@@ -29,3 +29,7 @@ data/cache/*
 # Generated reports
 reports/figures/*
 !reports/figures/.gitkeep
+
+# Fetched organization names
+scripts/*.csv
+scripts/*.json

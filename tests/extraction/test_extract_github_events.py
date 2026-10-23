@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pytest
+import requests
+
+# Ensure scripts/ is importable
+SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import extract_github_events as ege
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        text: str = "",
+        status_code: int = 200,
+        headers: Optional[Dict[str, str]] = None,
+        chunks: Optional[List[bytes]] = None,
+    ) -> None:
+        self.text = text
+        self.status_code = status_code
+        self.headers = headers or {}
+        self._chunks = chunks if chunks is not None else [text.encode("utf-8")]
+
+    def iter_content(self, chunk_size: int = 65536):
+        for chunk in self._chunks:
+            yield chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakeSession:
+    def __init__(self, responses: List[ object ]) -> None:
+        self.responses = list(responses)
+        self.calls: List[Dict[str, object]] = []
+
+    def post(self, url: str, data: bytes = b"", timeout: int = 90, stream: bool = False):
+        self.calls.append({"url": url, "data": data.decode("utf-8"), "stream": stream})
+        nxt = self.responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+# ---------------------------------------------------------------------------
+# MVP-1 Unit Tests: Schema, SQL Builder, Token Hygiene, Exception Detection
+# ---------------------------------------------------------------------------
+def test_no_hardcoded_github_token_in_source():
+    source = (SCRIPTS_DIR / "extract_github_events.py").read_text(encoding="utf-8")
+    assert "github_pat_" not in source
+    assert "ghp_" not in source
+
+
+def test_github_headers_read_from_env_only(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    with pytest.warns(RuntimeWarning, match="GITHUB_TOKEN"):
+        hdrs = ege._build_github_headers(include_token=True)
+    assert "Authorization" not in hdrs
+
+    monkeypatch.setenv("GITHUB_TOKEN", "test-dummy-token-value")
+    hdrs_auth = ege._build_github_headers(include_token=True)
+    assert hdrs_auth["Authorization"] == "Bearer test-dummy-token-value"
+
+
+def test_validate_repo_fullname_rejects_sql_injection():
+    ege._validate_repo_fullname("microsoft/vscode")
+    ege._validate_repo_fullname("open-mmlab/mmdetection_v2.0")
+    with pytest.raises(ValueError, match="Invalid repository name"):
+        ege._validate_repo_fullname("microsoft/vscode'; DROP TABLE github_events;--")
+    with pytest.raises(ValueError, match="Invalid repository name"):
+        ege._validate_repo_fullname("invalid_repo_without_slash")
+
+
+def test_build_events_chunk_query_uses_parameters_and_explicit_columns():
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2020, 10, 1, tzinfo=timezone.utc)
+    sql, params = ege.build_events_chunk_query("microsoft/vscode", since, until)
+
+    # No SELECT *
+    assert "SELECT *" not in sql
+    # Parameter placeholders used instead of interpolated repo string
+    assert "{repo:String}" in sql
+    assert "{types:Array(String)}" in sql
+    assert "{since:DateTime}" in sql
+    assert "{until:DateTime}" in sql
+    assert "microsoft/vscode" not in sql
+
+    # Conditional body expression included
+    assert ege.BODY_CONDITIONAL_EXPR in sql
+    assert "toString(toDate(created_at)) AS date" in sql
+
+    # v3 newly added research columns present
+    for col in (
+        "commit_id",
+        "original_commit_id",
+        "head_sha",
+        "path",
+        "head_ref",
+        "base_ref",
+        "maintainer_can_modify",
+        "requested_teams",
+        "locked",
+    ):
+        assert col in ege.EXPORT_COLUMNS
+        assert col in sql
+
+    # Excluded columns absent from projection
+    for excluded in ("diff_hunk", "file_time", "mergeable_state", "base_sha"):
+        assert excluded not in ege.EXPORT_COLUMNS
+
+    assert params["repo"] == "microsoft/vscode"
+    assert params["since"] == "2020-09-01 00:00:00"
+    assert params["until"] == "2020-10-01 00:00:00"
+    for et in ege.EVENT_TYPE_WHITELIST:
+        assert f"'{et}'" in params["types"]
+
+
+def test_stream_to_file_detects_http_200_embedded_exception(tmp_path):
+    corrupted_stream = [
+        b'"repo_name","event_type"\n"microsoft/vscode","PushEvent"\n',
+        b"\r\n__exception__\r\ntjzeiddubdfmklsz\r\n"
+        b"Code: 396. DB::Exception: Limit for result exceeded, max rows: 1.00 million "
+        b"(TOO_MANY_ROWS_OR_BYTES)\r\n169 tjzeiddubdfmklsz\r\n__exception__\r\n",
+    ]
+    session = FakeSession([FakeResponse(status_code=200, chunks=corrupted_stream)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    out_file = tmp_path / "chunk.csv"
+    with pytest.raises(ege.ClickHouseError) as exc_info:
+        client.stream_to_file("SELECT 1", str(out_file), expected_rows=10)
+
+    assert exc_info.value.too_large is True
+    assert exc_info.value.exception_code == "396"
+    assert not out_file.exists()
+
+
+def test_stream_to_file_detects_exception_header(tmp_path):
+    session = FakeSession(
+        [
+            FakeResponse(
+                text='"repo_name"\n',
+                status_code=200,
+                headers={"X-ClickHouse-Exception-Code": "159"},
+            )
+        ]
+    )
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+    out_file = tmp_path / "chunk.csv"
+
+    with pytest.raises(ege.ClickHouseError) as exc_info:
+        client.stream_to_file("SELECT 1", str(out_file), expected_rows=0)
+
+    assert exc_info.value.exception_code == "159"
+    assert exc_info.value.too_large is True
+
+
+def test_stream_to_file_detects_row_count_mismatch_and_retries(tmp_path):
+    # First attempt returns 1 row instead of 2; second attempt returns 2 rows
+    csv_1_row = b'"repo_name","event_type"\n"google/guava","PushEvent"\n'
+    csv_2_rows = (
+        b'"repo_name","event_type"\n'
+        b'"google/guava","PushEvent"\n'
+        b'"google/guava","IssuesEvent"\n'
+    )
+    session = FakeSession(
+        [
+            FakeResponse(status_code=200, chunks=[csv_1_row]),
+            FakeResponse(status_code=200, chunks=[csv_2_rows]),
+        ]
+    )
+    client = ege.ClickHouseClient(
+        session=session, max_retries=3, min_interval_sec=0, sleep_fn=lambda _: None
+    )
+    out_file = tmp_path / "chunk.csv"
+    rows = client.stream_to_file("SELECT 1", str(out_file), expected_rows=2)
+    assert rows == 2
+    assert len(session.calls) == 2
+    assert out_file.exists()
+
+# ---------------------------------------------------------------------------
+# MVP-2 Unit Tests: Window Planning & Subdivision
+# ---------------------------------------------------------------------------
+def test_plan_repo_windows_greedy_grouping():
+    # Simulate 3 months with 50k rows each; max_chunk_rows = 120k.
+    # Month 1 + 2 = 100k <= 120k -> Window 1
+    # Month 3 = 50k -> Window 2
+    mock_tsv = (
+        "2021-01-01\t50000\t10000000\n"
+        "2021-02-01\t50000\t10000000\n"
+        "2021-03-01\t50000\t10000000\n"
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 4, 1, tzinfo=timezone.utc)
+    windows = ege.plan_repo_windows(
+        client, "owner/repo", since, until, max_chunk_rows=120_000, max_chunk_bytes=100_000_000
+    )
+
+    assert len(windows) == 2
+    assert windows[0].since_dt == datetime(2021, 1, 1, tzinfo=timezone.utc)
+    assert windows[0].until_dt == datetime(2021, 3, 1, tzinfo=timezone.utc)
+    assert windows[0].planned_rows == 100_000
+
+    assert windows[1].since_dt == datetime(2021, 3, 1, tzinfo=timezone.utc)
+    assert windows[1].until_dt == datetime(2021, 4, 1, tzinfo=timezone.utc)
+    assert windows[1].planned_rows == 50_000
+
+
+def test_plan_repo_windows_subdivides_oversized_month():
+    # Month 1 is oversized (250k > 200k max); queries day counts:
+    # 2021-01-01 has 150k, 2021-01-02 has 100k
+    mock_month_tsv = "2021-01-01\t250000\t50000000\n"
+    mock_day_tsv = "2021-01-01\t150000\n2021-01-02\t100000\n"
+
+    session = FakeSession([FakeResponse(text=mock_month_tsv), FakeResponse(text=mock_day_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 1, 3, tzinfo=timezone.utc)
+    windows = ege.plan_repo_windows(
+        client, "owner/repo", since, until, max_chunk_rows=200_000
+    )
+
+    assert len(windows) == 2
+    assert windows[0].planned_rows == 150_000
+    assert windows[1].planned_rows == 100_000
+
+
+def test_split_window_in_half():
+    since = datetime(2021, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    until = datetime(2021, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    win = ege.TimeWindow(since, until)
+    w1, w2 = ege.split_window_in_half(win)
+
+    assert w1.since_dt == since
+    assert w1.until_dt == datetime(2021, 1, 1, 6, 0, 0, tzinfo=timezone.utc)
+    assert w2.since_dt == datetime(2021, 1, 1, 6, 0, 0, tzinfo=timezone.utc)
+    assert w2.until_dt == until
+
+
+# ---------------------------------------------------------------------------
+# MVP-3 Unit Tests: Manifest, Assembly & Pipeline
+# ---------------------------------------------------------------------------
+def test_manifest_signature_mismatch_resets(tmp_path):
+    m_path = str(tmp_path / "_manifest.json")
+    m1 = ege.RepoExtractionManifest(m_path, "sig1")
+    m1.mark_done("win1", "/tmp/win1.csv", 100)
+    assert m1.is_done("win1")
+
+    # Load with different signature
+    with pytest.warns(RuntimeWarning, match="Manifest signature mismatch"):
+        m2 = ege.RepoExtractionManifest(m_path, "sig2")
+    assert not m2.is_done("win1")
+    assert len(m2.windows) == 0
+
+
+def test_assemble_chunks_to_csv_single_header(tmp_path):
+    f1 = tmp_path / "c1.csv"
+    f2 = tmp_path / "c2.csv"
+    f1.write_text('"repo_name","event_type"\n"r1","PushEvent"\n', encoding="utf-8")
+    f2.write_text('"repo_name","event_type"\n"r1","IssuesEvent"\n', encoding="utf-8")
+
+    out_file = str(tmp_path / "combined.csv")
+    rows = ege.assemble_chunks_to_csv([str(f1), str(f2)], out_file)
+    assert rows == 2
+
+    content = Path(out_file).read_text(encoding="utf-8")
+    assert content.count('"repo_name"') == 1
+    lines = [line for line in content.strip().split("\n") if line]
+    assert len(lines) == 3
+
+
+def test_extract_repo_popularity_daily(tmp_path):
+    mock_tsv = '"repo_name","event_type","date","event_count"\n"owner/repo","WatchEvent","2021-01-01",5\n'
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    out_file = str(tmp_path / "pop.csv")
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 2, 1, tzinfo=timezone.utc)
+    rows = ege.extract_repo_popularity_daily(client, "owner/repo", since, until, out_file)
+    assert rows == 1
+    assert "WatchEvent" in Path(out_file).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# MVP-4 Unit Tests: Candidate Selection & Archive Coverage Daily
+# ---------------------------------------------------------------------------
+def test_parse_org_or_user_from_url():
+    kind, login = ege.parse_org_or_user_from_url("https://github.com/orgs/microsoft/repositories")
+    assert (kind, login) == ("org", "microsoft")
+
+    kind, login = ege.parse_org_or_user_from_url("https://github.com/google?tab=repositories")
+    assert (kind, login) == ("user", "google")
+
+
+def test_filter_and_select_org_repos_activity_threshold():
+    candidates = [
+        {"full_name": "org/active_repo", "stars": 5000},
+        {"full_name": "org/doc_repo", "stars": 4000},
+        {"full_name": "org/next_active_repo", "stars": 3000},
+    ]
+    # ClickHouse returns 300 PRs for active_repo, 10 for doc_repo, 250 for next_active_repo
+    mock_tsv = (
+        "org/active_repo\t10000\t300\n"
+        "org/doc_repo\t500\t10\n"
+        "org/next_active_repo\t8000\t250\n"
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    selected, manifest = ege.filter_and_select_org_repos(
+        client, candidates, target_amount=2, since_dt=since, until_dt=until, min_pr_events_last24m=200
+    )
+
+    assert len(selected) == 2
+    assert selected[0]["full_name"] == "org/active_repo"
+    assert selected[1]["full_name"] == "org/next_active_repo"
+
+    assert len(manifest) == 3
+    assert manifest[1]["full_name"] == "org/doc_repo"
+    assert manifest[1]["selected"] is False
+    assert manifest[1]["reason"] == "low_pr_activity"
+
+
+def test_generate_archive_coverage_daily(tmp_path):
+    mock_tsv = (
+        "2021-01-01\t1000\n"
+        "2021-01-02\t0\n"
+        "2021-01-03\t100\n"
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    out_file = str(tmp_path / "coverage.csv")
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 1, 4, tzinfo=timezone.utc)
+    days = ege.generate_archive_coverage_daily(client, since, until, out_file)
+    assert days == 3
+
+    import pandas as pd
+    df = pd.read_csv(out_file)
+    assert len(df) == 3
+    # Check that day 2 is marked as missing
+    assert df.loc[df["date"] == "2021-01-02", "is_missing"].iloc[0] == True
+
+
+# ---------------------------------------------------------------------------
+# MVP-5 Unit Tests: CLI Arguments & Entry Point
+# ---------------------------------------------------------------------------
+def test_parse_args_mutual_exclusion():
+    with pytest.raises(SystemExit):
+        ege.parse_args([])
+
+    with pytest.raises(SystemExit):
+        ege.parse_args(["--repo", "owner/repo", "--repo_list_url", "https://github.com/orgs/org/repositories", "--output_dir", "/tmp"])
+
+    args1 = ege.parse_args(["--repo", "owner/repo", "--output_dir", "/tmp/out"])
+    assert args1.repo == "owner/repo"
+    assert args1.output_dir == "/tmp/out"
+    assert args1.format == "csv"
+    assert args1.resume is True
+
+    args2 = ege.parse_args([
+        "--repo_list_url", "https://github.com/orgs/microsoft/repositories",
+        "--repo_amount", "5",
+        "--format", "parquet",
+        "--no-resume",
+        "--output_dir", "/tmp/out"
+    ])
+    assert args2.repo_list_url == "https://github.com/orgs/microsoft/repositories"
+    assert args2.repo_amount == 5
+    assert args2.format == "parquet"
+    assert args2.resume is False
+
+
+# ---------------------------------------------------------------------------
+# MVP-6 Unit Tests: Comprehensive Edge Cases, Hierarchical Drill-down & Resume
+# ---------------------------------------------------------------------------
+def test_subdivide_window_hierarchical_down_to_hour_and_event_type():
+    # 2-day window -> Month oversized (300k > 200k) -> Day 1 oversized (250k > 200k), Day 2 ok (50k)
+    # -> Day 1 Hour 00 has 220k (oversized -> split by event_type), Hour 01 has 30k (ok)
+    mock_month_tsv = "2021-01-01\t300000\t10000000\n"
+    mock_day_tsv = "2021-01-01\t250000\n2021-01-02\t50000\n"
+    mock_hour_tsv = "2021-01-01 00:00:00\t220000\n2021-01-01 01:00:00\t30000\n"
+
+    session = FakeSession(
+        [
+            FakeResponse(text=mock_month_tsv),
+            FakeResponse(text=mock_day_tsv),
+            FakeResponse(text=mock_hour_tsv),
+        ]
+    )
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2021, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    until = datetime(2021, 1, 3, 0, 0, 0, tzinfo=timezone.utc)
+    custom_types = ("PushEvent", "PullRequestEvent")
+
+    windows = ege.plan_repo_windows(
+        client,
+        "owner/repo",
+        since,
+        until,
+        max_chunk_rows=200_000,
+        event_types=custom_types,
+    )
+
+    # Day 1: Hour 00 split into 2 event_type windows + Hours 01..23 (23 hourly windows) = 25
+    # Day 2: 1 daily window (50k) -> 26 windows total
+    assert len(windows) == 26
+    assert windows[0].event_types == ("PushEvent",)
+    assert windows[1].event_types == ("PullRequestEvent",)
+    # Distinct window_ids even when single-type windows share identical timestamps
+    assert windows[0].window_id != windows[1].window_id
+    assert windows[2].planned_rows == 30000
+    assert windows[2].event_types == custom_types
+    assert windows[-1].planned_rows == 50000
+
+
+def test_plan_repo_windows_respects_estimated_bytes_limit():
+    # Two months with only 1,000 rows each, but 200 MB of text each; max_chunk_bytes = 300 MB.
+    # They must not be merged into a single 400 MB window.
+    mock_tsv = (
+        "2021-01-01\t1000\t200000000\n"
+        "2021-02-01\t1000\t200000000\n"
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 3, 1, tzinfo=timezone.utc)
+    windows = ege.plan_repo_windows(
+        client,
+        "owner/repo",
+        since,
+        until,
+        max_chunk_rows=200_000,
+        max_chunk_bytes=300_000_000,
+    )
+    assert len(windows) == 2
+
+
+def test_extract_repo_events_on_the_fly_halving_and_resumability(tmp_path):
+    # 1 month window (2021-01-01 to 2021-02-01) with 4 planned rows.
+    # First chunk query fails with Code 396 (TOO_MANY_ROWS_OR_BYTES).
+    # Pipeline splits the window in half and succeeds on both halves (2 rows each).
+    mock_month_tsv = "2021-01-01\t4\t1000\n"
+    too_large_resp = FakeResponse(
+        text="Code: 396. DB::Exception: Limit for result exceeded (TOO_MANY_ROWS_OR_BYTES)",
+        status_code=500,
+        headers={"X-ClickHouse-Exception-Code": "396"},
+    )
+    half1_csv = (
+        '"repo_name","event_type","created_at"\n'
+        '"owner/repo","PushEvent","2021-01-05 00:00:00"\n'
+        '"owner/repo","PushEvent","2021-01-10 00:00:00"\n'
+    )
+    half2_csv = (
+        '"repo_name","event_type","created_at"\n'
+        '"owner/repo","IssuesEvent","2021-01-20 00:00:00"\n'
+        '"owner/repo","PullRequestEvent","2021-01-25 00:00:00"\n'
+    )
+    pop_csv = '"repo_name","event_type","date","event_count"\n'
+
+    session1 = FakeSession(
+        [
+            FakeResponse(text=mock_month_tsv),
+            too_large_resp,
+            FakeResponse(text=half1_csv),
+            FakeResponse(text=half2_csv),
+            FakeResponse(text=pop_csv),
+        ]
+    )
+    client1 = ege.ClickHouseClient(session=session1, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 2, 1, tzinfo=timezone.utc)
+    res1 = ege.extract_repo_events(client1, "owner/repo", since, until, str(tmp_path))
+
+    assert res1["status"] == "success"
+    assert res1["written_rows"] == 4
+    assert Path(res1["output_file"]).exists()
+
+    # Now test resumability: pre-mark the full month window as done in manifest,
+    # verify that a second run does NOT re-stream the event chunk.
+    work_dir = tmp_path / "._chunks_owner_repo"
+    sig = ege.compute_query_signature(
+        "owner/repo", since, until, ege.EVENT_TYPE_WHITELIST, ege.EXPORT_COLUMNS
+    )
+    manifest = ege.RepoExtractionManifest(str(work_dir / "_manifest.json"), sig)
+    full_win = ege.TimeWindow(since, until, planned_rows=4)
+    full_chunk_path = work_dir / f"{full_win.window_id}.csv"
+    full_chunk_path.write_text(
+        '"repo_name","event_type","created_at"\n'
+        '"owner/repo","PushEvent","2021-01-05 00:00:00"\n'
+        '"owner/repo","PushEvent","2021-01-10 00:00:00"\n'
+        '"owner/repo","IssuesEvent","2021-01-20 00:00:00"\n'
+        '"owner/repo","PullRequestEvent","2021-01-25 00:00:00"\n',
+        encoding="utf-8",
+    )
+    manifest.mark_done(full_win.window_id, str(full_chunk_path), 4)
+
+    # Session2 only provides monthly stats + popularity query; if chunk stream were called, IndexError would occur
+    session2 = FakeSession(
+        [
+            FakeResponse(text=mock_month_tsv),
+            FakeResponse(text=pop_csv),
+        ]
+    )
+    client2 = ege.ClickHouseClient(session=session2, min_interval_sec=0, sleep_fn=lambda _: None)
+    res2 = ege.extract_repo_events(client2, "owner/repo", since, until, str(tmp_path), resume=True)
+
+    assert res2["status"] == "success"
+    assert res2["written_rows"] == 4
+    assert len(session2.calls) == 2
+
+
+def test_assemble_multiline_csv_and_parquet(tmp_path):
+    c1 = tmp_path / "c1.csv"
+    c2 = tmp_path / "c2.csv"
+    c1.write_text(
+        '"repo_name","event_type","body"\n'
+        '"owner/repo","IssueCommentEvent","line 1\nline 2 with ""quotes"""\n',
+        encoding="utf-8",
+    )
+    c2.write_text(
+        '"repo_name","event_type","body"\n'
+        '"owner/repo","PushEvent",""\n',
+        encoding="utf-8",
+    )
+
+    csv_out = str(tmp_path / "out.csv")
+    rows_csv = ege.assemble_chunks_to_csv([str(c1), str(c2)], csv_out)
+    assert rows_csv == 2
+    assert ege._count_csv_data_rows(csv_out) == 2
+
+    pq_out = str(tmp_path / "out.parquet")
+    rows_pq = ege.assemble_chunks_to_parquet([str(c1), str(c2)], pq_out)
+    assert rows_pq == 2
+
+    import pandas as pd
+    df_pq = pd.read_parquet(pq_out, engine="fastparquet")
+    assert len(df_pq) == 2
+    assert "line 2" in df_pq.loc[0, "body"]
