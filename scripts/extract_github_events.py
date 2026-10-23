@@ -1,872 +1,1421 @@
-import os
-import json
-import re
-import shutil
-import subprocess
-import tempfile
-import time
+from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import warnings
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlencode, urlsplit
+
 import pandas as pd
 import requests
-from datetime import datetime, timezone
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
 
 # ---------------------------------------------------------------------------
-# Constants
+# Constants & Schema Definitions (MVP-1)
 # ---------------------------------------------------------------------------
-API_PAGE_SIZE = 100
-SUBPROCESS_TIMEOUT = 300  # seconds
+CLICKHOUSE_PLAY_URL = "https://play.clickhouse.com/"
+CLICKHOUSE_DEFAULT_USER = "play"
+DEFAULT_SINCE = "2020-09-01T00:00:00Z"
+DEFAULT_UNTIL = "2025-10-01T00:00:00Z"
+
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN") if os.getenv("GITHUB_TOKEN") else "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"
+
+# 11 event types relevant to software team performance research
+EVENT_TYPE_WHITELIST: Tuple[str, ...] = (
+    "PushEvent",
+    "PullRequestEvent",
+    "PullRequestReviewEvent",
+    "PullRequestReviewCommentEvent",
+    "IssuesEvent",
+    "IssueCommentEvent",
+    "CommitCommentEvent",
+    "CreateEvent",
+    "DeleteEvent",
+    "ReleaseEvent",
+    "MemberEvent",
+)
+
+POPULARITY_EVENT_TYPES: Tuple[str, ...] = (
+    "WatchEvent",
+    "ForkEvent",
+)
+
+# Conditional body export expression: retain body only on comments, reviews,
+# releases, and issue/PR creation events to avoid massive redundant text on
+# every state transition.
+BODY_CONDITIONAL_EXPR = (
+    "if("
+    "event_type IN ('IssueCommentEvent', 'PullRequestReviewCommentEvent', "
+    "'CommitCommentEvent', 'PullRequestReviewEvent', 'ReleaseEvent') "
+    "OR (event_type IN ('IssuesEvent', 'PullRequestEvent') AND action = 'opened'), "
+    "body, ''"
+    ")"
+)
+
+# Explicit column definitions (41 output columns: 40 from table + 1 derived 'date').
+# Strictly forbids SELECT *.
+EXPORT_COLUMN_SPECS: Tuple[Tuple[str, str], ...] = (
+    ("repo_name", "repo_name"),
+    ("event_type", "event_type"),
+    ("actor_login", "actor_login"),
+    ("created_at", "created_at"),
+    ("date", "toString(toDate(created_at)) AS date"),
+    ("action", "action"),
+    ("number", "number"),
+    ("comment_id", "comment_id"),
+    ("creator_user_login", "creator_user_login"),
+    ("author_association", "author_association"),
+    ("merged", "merged"),
+    ("merged_at", "merged_at"),
+    ("closed_at", "closed_at"),
+    ("merged_by", "merged_by"),
+    ("commits", "commits"),
+    ("additions", "additions"),
+    ("deletions", "deletions"),
+    ("changed_files", "changed_files"),
+    ("review_comments", "review_comments"),
+    ("comments", "comments"),
+    ("state", "state"),
+    ("labels", "labels"),
+    ("assignee", "assignee"),
+    ("assignees", "assignees"),
+    ("review_state", "review_state"),
+    ("requested_reviewers", "requested_reviewers"),
+    ("push_size", "push_size"),
+    ("push_distinct_size", "push_distinct_size"),
+    ("ref", "ref"),
+    ("ref_type", "ref_type"),
+    ("release_tag_name", "release_tag_name"),
+    ("member_login", "member_login"),
+    ("title", "title"),
+    ("body", f"{BODY_CONDITIONAL_EXPR} AS body"),
+    ("commit_id", "commit_id"),
+    ("original_commit_id", "original_commit_id"),
+    ("head_sha", "head_sha"),
+    ("path", "path"),
+    ("head_ref", "head_ref"),
+    ("base_ref", "base_ref"),
+    ("maintainer_can_modify", "maintainer_can_modify"),
+    ("requested_teams", "requested_teams"),
+    ("locked", "locked"),
+)
+
+EXPORT_COLUMNS: Tuple[str, ...] = tuple(col for col, _ in EXPORT_COLUMN_SPECS)
+
+_EXCEPTION_MARKER_RE = re.compile(r"(__exception__|Code:\s*\d+\.\s*DB::Exception)")
+
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Exceptions
 # ---------------------------------------------------------------------------
+class ClickHouseError(RuntimeError):
+    """Base exception for ClickHouse query failures."""
 
-def _build_headers(include_token=True):
-    """Build GitHub API request headers.
-
-    Args:
-        include_token: If False the Authorization header is omitted, which is
-            appropriate for HTML page fetches where sending the token is
-            unnecessary.
-    """
-    h = {
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/91.0.4472.124 Safari/537.36"
-        ),
-    }
-    if include_token:
-        token = os.getenv("GITHUB_TOKEN")
-        if token:
-            h["Authorization"] = f"token {token}"
-    return h
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        exception_code: Optional[str] = None,
+        retryable: bool = False,
+        too_large: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.exception_code = exception_code
+        self.retryable = retryable
+        self.too_large = too_large
 
 
-def _validate_repo_fullname(repo_fullname):
+# ---------------------------------------------------------------------------
+# Validation & Formatting Helpers
+# ---------------------------------------------------------------------------
+def _validate_repo_fullname(repo_fullname: str) -> None:
     """Raise ``ValueError`` unless *repo_fullname* matches ``owner/repo``."""
-    if not REPO_PATTERN.match(repo_fullname):
+    if not isinstance(repo_fullname, str) or not REPO_PATTERN.match(repo_fullname):
         raise ValueError(
             f"Invalid repository name '{repo_fullname}'. "
             "Expected format: 'owner/repo' (alphanumeric, '.', '-', '_')."
         )
 
 
-def parse_dt(dt_str):
-    """Parse an ISO 8601 datetime string to a timezone-aware UTC datetime."""
+def parse_dt(dt_str: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO 8601 or ``YYYY-MM-DD[ HH:MM:SS]`` string to UTC datetime."""
     if not dt_str:
         return None
-    if dt_str.endswith("Z"):
-        dt_str = dt_str[:-1] + "+00:00"
-    return datetime.fromisoformat(dt_str).astimezone(timezone.utc)
+    cleaned = dt_str.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
-def _format_dt(dt):
-    """Format a datetime object to ``YYYY-MM-DD HH:MM:SS``."""
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+def format_ch_datetime(dt: datetime) -> str:
+    """Format a datetime object as UTC ``YYYY-MM-DD HH:MM:SS`` for ClickHouse."""
+    utc_dt = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt
+    return utc_dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _check_rate_limit(response):
-    """Inspect GitHub rate-limit headers and wait for reset if feasible.
-
-    Returns ``True`` if the caller should **retry** the request (i.e. we
-    waited successfully), ``False`` otherwise.
-    """
-    remaining = response.headers.get("X-RateLimit-Remaining")
-    if remaining is not None and int(remaining) == 0:
-        reset_ts = response.headers.get("X-RateLimit-Reset")
-        if reset_ts:
-            reset_time = datetime.fromtimestamp(int(reset_ts), tz=timezone.utc)
-            wait_seconds = (reset_time - datetime.now(timezone.utc)).total_seconds()
-            if 0 < wait_seconds <= 900:  # wait up to 15 minutes
-                print(f"Rate limit exhausted. Waiting {wait_seconds:.0f}s until reset...")
-                time.sleep(wait_seconds + 1)
-                return True
-            print(
-                f"Rate limit exhausted. Resets at {reset_time.isoformat()}. "
-                "Aborting further API calls."
-            )
+def _build_github_headers(include_token: bool = True) -> Dict[str, str]:
+    """Build GitHub REST API headers reading token strictly from environment."""
+    headers = {
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "software-team-performance-extractor/2.0",
+    }
+    if include_token:
+        token = os.getenv("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         else:
-            print("Rate limit exhausted (no reset header). Aborting further API calls.")
-    return False
+            warnings.warn(
+                "GITHUB_TOKEN environment variable is not set; running unauthenticated.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return headers
 
 
-def _api_get(url, headers, params):
-    """GET with a single rate-limit-aware retry."""
-    response = requests.get(url, headers=headers, params=params, timeout=15)
-    if response.status_code == 403 and _check_rate_limit(response):
-        response = requests.get(url, headers=headers, params=params, timeout=15)
-    return response
+def format_ch_array_param(values: Sequence[str]) -> str:
+    """Format a sequence of strings as a ClickHouse Array(String) parameter literal."""
+    escaped = []
+    for val in values:
+        safe = val.replace("\\", "\\\\").replace("'", "\\'")
+        escaped.append(f"'{safe}'")
+    return "[" + ",".join(escaped) + "]"
 
 
 # ---------------------------------------------------------------------------
-# Data extraction
+# SQL Builders
 # ---------------------------------------------------------------------------
+def build_select_clause() -> str:
+    """Return the explicit SQL column projection list (never ``SELECT *``)."""
+    return ",\n    ".join(expr for _, expr in EXPORT_COLUMN_SPECS)
 
-def get_git_commits(repo_fullname, since_str, until_str):
-    """Clone repository metadata and extract commits in the given period."""
+
+def build_events_chunk_query(
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+    fmt: str = "CSVWithNames",
+) -> Tuple[str, Dict[str, str]]:
+    """Build parameterized SQL query and query parameters for a single time window."""
     _validate_repo_fullname(repo_fullname)
+    if not event_types:
+        raise ValueError("event_types must not be empty")
+    if since_dt >= until_dt:
+        raise ValueError(f"since_dt ({since_dt}) must be strictly before until_dt ({until_dt})")
 
-    temp_dir = tempfile.mkdtemp(prefix="ghextract_")
-    try:
-        print(f"Cloning repository metadata for {repo_fullname}...")
-        repo_url = f"https://github.com/{repo_fullname}.git"
-        clone_result = subprocess.run(
-            ["git", "clone", "--bare", "--filter=blob:none", repo_url, temp_dir],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=SUBPROCESS_TIMEOUT,
+    select_exprs = build_select_clause()
+    sql = (
+        f"SELECT\n    {select_exprs}\n"
+        "FROM github_events\n"
+        "WHERE repo_name = {repo:String}\n"
+        "  AND event_type IN {types:Array(String)}\n"
+        "  AND created_at >= {since:DateTime}\n"
+        "  AND created_at < {until:DateTime}\n"
+        "ORDER BY created_at ASC, event_type ASC, comment_id ASC\n"
+        f"FORMAT {fmt}"
+    )
+    params = {
+        "repo": repo_fullname,
+        "types": format_ch_array_param(event_types),
+        "since": format_ch_datetime(since_dt),
+        "until": format_ch_datetime(until_dt),
+    }
+    return sql, params
+
+
+# ---------------------------------------------------------------------------
+# ClickHouse Client & Embedded Exception Detection
+# ---------------------------------------------------------------------------
+def _classify_ch_error(text: str, status_code: Optional[int], exc_code: Optional[str]) -> Tuple[bool, bool]:
+    """Return ``(retryable, too_large)`` flags for a ClickHouse failure."""
+    upper = text.upper()
+    too_large = (
+        exc_code in {"396", "158", "159", "241"}
+        or "TOO_MANY_ROWS" in upper
+        or "TOO_MANY_BYTES" in upper
+        or "TOO_MANY_ROWS_OR_BYTES" in upper
+        or "TIMEOUT_EXCEEDED" in upper
+        or "MEMORY_LIMIT_EXCEEDED" in upper
+        or "LIMIT FOR RESULT EXCEEDED" in upper
+    )
+    retryable = (
+        too_large
+        or status_code in {429, 500, 502, 503, 504}
+        or exc_code in {"159", "209", "210"}
+    )
+    return retryable, too_large
+
+
+def inspect_text_for_ch_exception(text: str, headers: Optional[Dict[str, str]] = None) -> None:
+    """Raise :class:`ClickHouseError` if headers or body contain a ClickHouse exception."""
+    hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+    exc_code = hdrs.get("x-clickhouse-exception-code")
+    if exc_code:
+        retryable, too_large = _classify_ch_error(text, 200, exc_code)
+        raise ClickHouseError(
+            f"ClickHouse header reported exception code {exc_code}: {text[:300]}",
+            status_code=200,
+            exception_code=exc_code,
+            retryable=retryable,
+            too_large=too_large,
         )
-        if clone_result.returncode != 0:
-            raise RuntimeError(
-                f"git clone failed (exit {clone_result.returncode}): "
-                f"{clone_result.stderr.strip()}"
+
+    match = _EXCEPTION_MARKER_RE.search(text)
+    if match:
+        code_match = re.search(r"Code:\s*(\d+)\.\s*DB::Exception", text)
+        detected_code = code_match.group(1) if code_match else None
+        snippet_start = max(0, match.start() - 40)
+        snippet = text[snippet_start : match.start() + 300]
+        retryable, too_large = _classify_ch_error(snippet, 200, detected_code)
+        raise ClickHouseError(
+            f"ClickHouse embedded exception detected in response body: {snippet.strip()}",
+            status_code=200,
+            exception_code=detected_code,
+            retryable=retryable,
+            too_large=too_large,
+        )
+
+
+def _count_csv_data_rows(file_path: str) -> int:
+    """Count logical CSV data rows (excluding header) using Python's csv reader."""
+    # Increase field size limit for large issue/comment bodies
+    csv.field_size_limit(10 * 1024 * 1024)
+    with open(file_path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        try:
+            header = next(reader)
+        except StopIteration:
+            return 0
+        if not header:
+            return 0
+        count = 0
+        for row in reader:
+            if not any(cell.strip() for cell in row):
+                continue
+            for cell in row:
+                if "__exception__" in cell or "DB::Exception" in cell:
+                    inspect_text_for_ch_exception(cell)
+            count += 1
+        return count
+
+
+def _count_jsonl_rows(file_path: str) -> int:
+    """Count JSONEachRow lines and validate no embedded exceptions."""
+    count = 0
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            inspect_text_for_ch_exception(stripped)
+            count += 1
+    return count
+
+
+class ClickHouseClient:
+    """Safe HTTP client for ClickHouse Play instance with parameterization & retries."""
+
+    def __init__(
+        self,
+        base_url: str = CLICKHOUSE_PLAY_URL,
+        user: str = CLICKHOUSE_DEFAULT_USER,
+        timeout: int = 90,
+        max_retries: int = 5,
+        backoff_base: float = 1.5,
+        min_interval_sec: float = 1.0,
+        session: Optional[requests.Session] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.base_url = base_url
+        self.user = user
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.backoff_base = backoff_base
+        self.min_interval_sec = min_interval_sec
+        self.session = session or requests.Session()
+        self.sleep_fn = sleep_fn
+        self._last_request_ts: Optional[float] = None
+
+    def _throttle(self) -> None:
+        if self._last_request_ts is not None and self.min_interval_sec > 0:
+            elapsed = time.monotonic() - self._last_request_ts
+            if elapsed < self.min_interval_sec:
+                self.sleep_fn(self.min_interval_sec - elapsed)
+        self._last_request_ts = time.monotonic()
+
+    def build_request_url(self, params: Optional[Dict[str, str]] = None) -> str:
+        query_dict: Dict[str, str] = {"user": self.user}
+        if params:
+            for k, v in params.items():
+                key = k if k.startswith("param_") else f"param_{k}"
+                query_dict[key] = str(v)
+        sep = "&" if "?" in self.base_url else "?"
+        return f"{self.base_url}{sep}{urlencode(query_dict)}"
+
+    def query_text(self, sql: str, params: Optional[Dict[str, str]] = None) -> str:
+        """Execute a short query and return validated text response with retries."""
+        url = self.build_request_url(params)
+        last_err: Optional[Exception] = None
+
+        for attempt in range(1, self.max_retries + 1):
+            self._throttle()
+            try:
+                resp = self.session.post(
+                    url,
+                    data=sql.encode("utf-8"),
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as exc:
+                last_err = ClickHouseError(
+                    f"ClickHouse network error on attempt {attempt}: {exc}",
+                    retryable=True,
+                )
+            else:
+                if resp.status_code != 200:
+                    exc_code = resp.headers.get("X-ClickHouse-Exception-Code")
+                    retryable, too_large = _classify_ch_error(
+                        resp.text, resp.status_code, exc_code
+                    )
+                    last_err = ClickHouseError(
+                        f"ClickHouse HTTP {resp.status_code}: {resp.text[:300]}",
+                        status_code=resp.status_code,
+                        exception_code=exc_code,
+                        retryable=retryable,
+                        too_large=too_large,
+                    )
+                    if too_large or not retryable:
+                        raise last_err
+                else:
+                    try:
+                        inspect_text_for_ch_exception(resp.text, dict(resp.headers))
+                        return resp.text
+                    except ClickHouseError as ch_err:
+                        last_err = ch_err
+                        if ch_err.too_large or not ch_err.retryable:
+                            raise ch_err
+
+            if attempt < self.max_retries:
+                wait = self.backoff_base ** (attempt - 1)
+                self.sleep_fn(wait)
+
+        assert last_err is not None
+        raise last_err
+
+    def stream_to_file(
+        self,
+        sql: str,
+        output_path: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        expected_rows: Optional[int] = None,
+        fmt: str = "CSVWithNames",
+    ) -> int:
+        """Stream query result to *output_path*, checking for embedded exceptions and row count."""
+        url = self.build_request_url(params)
+        tmp_path = f"{output_path}.part"
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        last_err: Optional[Exception] = None
+
+        for attempt in range(1, self.max_retries + 1):
+            self._throttle()
+            try:
+                with self.session.post(
+                    url,
+                    data=sql.encode("utf-8"),
+                    timeout=self.timeout,
+                    stream=True,
+                ) as resp:
+                    if resp.status_code != 200:
+                        body_preview = resp.text[:300]
+                        exc_code = resp.headers.get("X-ClickHouse-Exception-Code")
+                        retryable, too_large = _classify_ch_error(
+                            body_preview, resp.status_code, exc_code
+                        )
+                        err = ClickHouseError(
+                            f"ClickHouse HTTP {resp.status_code}: {body_preview}",
+                            status_code=resp.status_code,
+                            exception_code=exc_code,
+                            retryable=retryable,
+                            too_large=too_large,
+                        )
+                        if too_large or not retryable:
+                            raise err
+                        last_err = err
+                    else:
+                        # Check header before streaming
+                        inspect_text_for_ch_exception("", dict(resp.headers))
+                        tail_buffer = ""
+                        with open(tmp_path, "wb") as out_f:
+                            for chunk in resp.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                out_f.write(chunk)
+                                decoded = chunk.decode("utf-8", errors="replace")
+                                window = tail_buffer + decoded
+                                inspect_text_for_ch_exception(window)
+                                tail_buffer = decoded[-512:]
+
+                        if fmt == "CSVWithNames":
+                            actual_rows = _count_csv_data_rows(tmp_path)
+                        elif fmt == "JSONEachRow":
+                            actual_rows = _count_jsonl_rows(tmp_path)
+                        else:
+                            raise ValueError(f"Unsupported stream format: {fmt}")
+
+                        if expected_rows is not None and actual_rows != expected_rows:
+                            raise ClickHouseError(
+                                f"Row count mismatch: expected {expected_rows}, got {actual_rows}",
+                                status_code=200,
+                                retryable=True,
+                            )
+
+                        os.replace(tmp_path, output_path)
+                        return actual_rows
+
+            except requests.RequestException as exc:
+                last_err = ClickHouseError(
+                    f"Stream network error on attempt {attempt}: {exc}",
+                    retryable=True,
+                )
+            except ClickHouseError as ch_err:
+                last_err = ch_err
+                if ch_err.too_large or not ch_err.retryable:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                    raise ch_err
+
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+            if attempt < self.max_retries:
+                wait = self.backoff_base ** (attempt - 1)
+                self.sleep_fn(wait)
+
+        assert last_err is not None
+        raise last_err
+
+# ---------------------------------------------------------------------------
+# MVP-2: Adaptive Window Planning & Subdivision
+# ---------------------------------------------------------------------------
+DEFAULT_MAX_CHUNK_ROWS = 200_000
+DEFAULT_MAX_CHUNK_BYTES = 300 * 1024 * 1024  # 300 MB
+
+
+@dataclass(frozen=True)
+class TimeWindow:
+    since_dt: datetime
+    until_dt: datetime
+    planned_rows: int = 0
+    estimated_bytes: int = 0
+    event_types: Tuple[str, ...] = EVENT_TYPE_WHITELIST
+
+    @property
+    def window_id(self) -> str:
+        s = self.since_dt.strftime("%Y%m%d%H%M%S")
+        u = self.until_dt.strftime("%Y%m%d%H%M%S")
+        if set(self.event_types) == set(EVENT_TYPE_WHITELIST):
+            types_sig = "all"
+        elif len(self.event_types) == 1:
+            types_sig = self.event_types[0]
+        else:
+            thash = hashlib.sha256(",".join(sorted(self.event_types)).encode("utf-8")).hexdigest()[:6]
+            types_sig = f"t{len(self.event_types)}_{thash}"
+        return f"{s}_{u}_{types_sig}"
+
+
+def _get_next_month_start(dt: datetime) -> datetime:
+    """Return the start of the next calendar month in UTC."""
+    year = dt.year + (1 if dt.month == 12 else 0)
+    month = 1 if dt.month == 12 else dt.month + 1
+    return datetime(year, month, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+
+def query_repo_monthly_stats(
+    client: ClickHouseClient,
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+) -> List[Tuple[datetime, datetime, int, int]]:
+    """Query monthly row counts and estimated text bytes for a repository."""
+    _validate_repo_fullname(repo_fullname)
+    sql = (
+        f"SELECT\n"
+        f"    toStartOfMonth(created_at) AS m,\n"
+        f"    count() AS c,\n"
+        f"    sum(length(title) + length({BODY_CONDITIONAL_EXPR})) AS text_b\n"
+        f"FROM github_events\n"
+        f"WHERE repo_name = {{repo:String}}\n"
+        f"  AND event_type IN {{types:Array(String)}}\n"
+        f"  AND created_at >= {{since:DateTime}}\n"
+        f"  AND created_at < {{until:DateTime}}\n"
+        f"GROUP BY m\n"
+        f"ORDER BY m ASC\n"
+        f"FORMAT TSV"
+    )
+    params = {
+        "repo": repo_fullname,
+        "types": format_ch_array_param(event_types),
+        "since": format_ch_datetime(since_dt),
+        "until": format_ch_datetime(until_dt),
+    }
+    raw = client.query_text(sql, params)
+    monthly_data: Dict[str, Tuple[int, int]] = {}
+    for line in raw.strip().split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            m_str = parts[0].strip()
+            c = int(parts[1].strip())
+            tb = int(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else 0
+            # m_str is like 'YYYY-MM-DD [HH:MM:SS]'
+            monthly_data[m_str[:7]] = (c, tb)
+
+    # Build dense list of calendar months between since_dt and until_dt
+    results = []
+    curr = datetime(since_dt.year, since_dt.month, 1, tzinfo=timezone.utc)
+    while curr < until_dt:
+        nxt = _get_next_month_start(curr)
+        win_start = max(curr, since_dt)
+        win_end = min(nxt, until_dt)
+        if win_start < win_end:
+            m_key = curr.strftime("%Y-%m")
+            cnt, text_b = monthly_data.get(m_key, (0, 0))
+            est_b = text_b + cnt * 600
+            results.append((win_start, win_end, cnt, est_b))
+        curr = nxt
+
+    return results
+
+
+def subdivide_window_hierarchical(
+    client: ClickHouseClient,
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    max_chunk_rows: int = DEFAULT_MAX_CHUNK_ROWS,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+) -> List[TimeWindow]:
+    """Recursively subdivide an oversized window: Month -> Day -> Hour -> Event Type."""
+    span = until_dt - since_dt
+
+    # If span is greater than 1 day, subdivide by day
+    if span > timedelta(days=1):
+        sql = (
+            "SELECT toDate(created_at) AS d, count() AS c\n"
+            "FROM github_events\n"
+            "WHERE repo_name = {repo:String}\n"
+            "  AND event_type IN {types:Array(String)}\n"
+            "  AND created_at >= {since:DateTime}\n"
+            "  AND created_at < {until:DateTime}\n"
+            "GROUP BY d ORDER BY d ASC\n"
+            "FORMAT TSV"
+        )
+        params = {
+            "repo": repo_fullname,
+            "types": format_ch_array_param(event_types),
+            "since": format_ch_datetime(since_dt),
+            "until": format_ch_datetime(until_dt),
+        }
+        raw = client.query_text(sql, params)
+        day_counts = {}
+        for line in raw.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                day_counts[parts[0].strip()] = int(parts[1].strip())
+
+        windows = []
+        curr_d = since_dt
+        while curr_d < until_dt:
+            nxt_d = min(curr_d + timedelta(days=1), until_dt)
+            # Normalize nxt_d to start of next day if not reaching until_dt
+            if nxt_d < until_dt:
+                nxt_d = datetime(curr_d.year, curr_d.month, curr_d.day, tzinfo=timezone.utc) + timedelta(days=1)
+                nxt_d = min(nxt_d, until_dt)
+
+            d_key = curr_d.strftime("%Y-%m-%d")
+            c = day_counts.get(d_key, 0)
+            est_b = c * 1000
+
+            if c <= max_chunk_rows and est_b <= max_chunk_bytes:
+                windows.append(TimeWindow(curr_d, nxt_d, planned_rows=c, estimated_bytes=est_b, event_types=tuple(event_types)))
+            else:
+                windows.extend(subdivide_window_hierarchical(
+                    client, repo_fullname, curr_d, nxt_d, max_chunk_rows, max_chunk_bytes, event_types
+                ))
+            curr_d = nxt_d
+        return windows
+
+    # If span is <= 1 day and > 1 hour, subdivide by hour
+    if span > timedelta(hours=1):
+        sql = (
+            "SELECT toStartOfHour(created_at) AS h, count() AS c\n"
+            "FROM github_events\n"
+            "WHERE repo_name = {repo:String}\n"
+            "  AND event_type IN {types:Array(String)}\n"
+            "  AND created_at >= {since:DateTime}\n"
+            "  AND created_at < {until:DateTime}\n"
+            "GROUP BY h ORDER BY h ASC\n"
+            "FORMAT TSV"
+        )
+        params = {
+            "repo": repo_fullname,
+            "types": format_ch_array_param(event_types),
+            "since": format_ch_datetime(since_dt),
+            "until": format_ch_datetime(until_dt),
+        }
+        raw = client.query_text(sql, params)
+        hour_counts = {}
+        for line in raw.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                h_str = parts[0].strip()
+                hour_counts[h_str[:13]] = int(parts[1].strip())
+
+        windows = []
+        curr_h = since_dt
+        while curr_h < until_dt:
+            nxt_h = min(curr_h + timedelta(hours=1), until_dt)
+            h_key = curr_h.strftime("%Y-%m-%d %H")
+            c = hour_counts.get(h_key, 0)
+            est_b = c * 1000
+
+            if c <= max_chunk_rows and est_b <= max_chunk_bytes:
+                windows.append(TimeWindow(curr_h, nxt_h, planned_rows=c, estimated_bytes=est_b, event_types=tuple(event_types)))
+            else:
+                windows.extend(subdivide_window_hierarchical(
+                    client, repo_fullname, curr_h, nxt_h, max_chunk_rows, max_chunk_bytes, event_types
+                ))
+            curr_h = nxt_h
+        return windows
+
+    # Single hour or smaller still oversized: subdivide by event_type
+    windows = []
+    for et in event_types:
+        windows.append(TimeWindow(since_dt, until_dt, planned_rows=0, estimated_bytes=0, event_types=(et,)))
+    return windows
+
+
+def plan_repo_windows(
+    client: ClickHouseClient,
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    max_chunk_rows: int = DEFAULT_MAX_CHUNK_ROWS,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+) -> List[TimeWindow]:
+    """Greedily group adjacent calendar months into windows; subdivide oversized months."""
+    monthly_stats = query_repo_monthly_stats(client, repo_fullname, since_dt, until_dt, event_types)
+    windows: List[TimeWindow] = []
+
+    curr_start: Optional[datetime] = None
+    curr_end: Optional[datetime] = None
+    curr_rows = 0
+    curr_bytes = 0
+
+    for m_start, m_end, m_rows, m_bytes in monthly_stats:
+        if m_rows > max_chunk_rows or m_bytes > max_chunk_bytes:
+            # Flush current accumulation if any
+            if curr_start is not None and curr_end is not None:
+                windows.append(TimeWindow(curr_start, curr_end, curr_rows, curr_bytes, tuple(event_types)))
+                curr_start = None
+                curr_end = None
+                curr_rows = 0
+                curr_bytes = 0
+
+            # Subdivide oversized month
+            sub_windows = subdivide_window_hierarchical(
+                client, repo_fullname, m_start, m_end, max_chunk_rows, max_chunk_bytes, event_types
             )
+            windows.extend(sub_windows)
+            continue
 
-        # NUL byte delimiter avoids collisions with author names / emails
-        cmd = [
-            "git", "-C", temp_dir, "log",
-            "--format=%H%x00%an%x00%ae%x00%aI%x00%s",
-        ]
-        if since_str:
-            cmd.append(f"--since={since_str}")
-        if until_str:
-            cmd.append(f"--until={until_str}")
+        # Check if adding this month exceeds constraints
+        if curr_start is None:
+            curr_start = m_start
+            curr_end = m_end
+            curr_rows = m_rows
+            curr_bytes = m_bytes
+        elif (curr_rows + m_rows <= max_chunk_rows) and (curr_bytes + m_bytes <= max_chunk_bytes):
+            curr_end = m_end
+            curr_rows += m_rows
+            curr_bytes += m_bytes
+        else:
+            windows.append(TimeWindow(curr_start, curr_end, curr_rows, curr_bytes, tuple(event_types)))
+            curr_start = m_start
+            curr_end = m_end
+            curr_rows = m_rows
+            curr_bytes = m_bytes
 
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
-        )
+    if curr_start is not None and curr_end is not None:
+        windows.append(TimeWindow(curr_start, curr_end, curr_rows, curr_bytes, tuple(event_types)))
 
-        commits = []
-        if result.returncode == 0 and result.stdout:
-            for line in result.stdout.strip().split("\n"):
-                if not line:
+    return windows
+
+
+def split_window_in_half(window: TimeWindow) -> Tuple[TimeWindow, TimeWindow]:
+    """Split a TimeWindow exactly in half temporally, or by event_types if span is tiny."""
+    total_sec = (window.until_dt - window.since_dt).total_seconds()
+    if total_sec > 2:
+        mid_dt = window.since_dt + timedelta(seconds=int(total_sec / 2))
+        w1 = TimeWindow(window.since_dt, mid_dt, planned_rows=0, estimated_bytes=0, event_types=window.event_types)
+        w2 = TimeWindow(mid_dt, window.until_dt, planned_rows=0, estimated_bytes=0, event_types=window.event_types)
+        return w1, w2
+
+    # If time span cannot be cleanly divided, split event_types if more than 1
+    if len(window.event_types) > 1:
+        mid_idx = len(window.event_types) // 2
+        w1 = TimeWindow(window.since_dt, window.until_dt, planned_rows=0, estimated_bytes=0, event_types=window.event_types[:mid_idx])
+        w2 = TimeWindow(window.since_dt, window.until_dt, planned_rows=0, estimated_bytes=0, event_types=window.event_types[mid_idx:])
+        return w1, w2
+
+    raise RuntimeError(f"Cannot subdivide window {window.window_id} any further")
+
+
+# ---------------------------------------------------------------------------
+# MVP-3: Chunk Streaming, Manifest & Resumability, Assembly & Popularity
+# ---------------------------------------------------------------------------
+def compute_query_signature(
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    event_types: Sequence[str],
+    columns: Sequence[str],
+) -> str:
+    """Compute a deterministic hash signature of the extraction configuration."""
+    raw = (
+        f"{repo_fullname}|{format_ch_datetime(since_dt)}|{format_ch_datetime(until_dt)}|"
+        f"{','.join(sorted(event_types))}|{','.join(columns)}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+class RepoExtractionManifest:
+    """Manages chunk manifest state machine for resumable extraction."""
+
+    def __init__(self, manifest_path: str, signature: str):
+        self.manifest_path = manifest_path
+        self.signature = signature
+        self.windows: Dict[str, Dict[str, Any]] = {}
+        self.load()
+
+    def load(self) -> None:
+        if os.path.exists(self.manifest_path):
+            try:
+                with open(self.manifest_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("signature") != self.signature:
+                    warnings.warn(
+                        f"Manifest signature mismatch in {self.manifest_path}. "
+                        "Extraction parameters changed; discarding previous chunk progress.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    self.windows = {}
+                else:
+                    self.windows = data.get("windows", {})
+            except Exception as e:
+                warnings.warn(f"Failed to read manifest {self.manifest_path}: {e}; resetting.", RuntimeWarning)
+                self.windows = {}
+
+    def save(self) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(self.manifest_path)), exist_ok=True)
+        tmp = f"{self.manifest_path}.tmp"
+        payload = {
+            "signature": self.signature,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "windows": self.windows,
+        }
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, self.manifest_path)
+
+    def is_done(self, window_id: str) -> bool:
+        return self.windows.get(window_id, {}).get("status") == "done"
+
+    def mark_done(self, window_id: str, file_path: str, rows: int) -> None:
+        self.windows[window_id] = {
+            "status": "done",
+            "file_path": file_path,
+            "rows": rows,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.save()
+
+    def mark_failed(self, window_id: str, error: str) -> None:
+        self.windows[window_id] = {
+            "status": "failed",
+            "error": error,
+            "failed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.save()
+
+
+def extract_repo_popularity_daily(
+    client: ClickHouseClient,
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    output_path: str,
+) -> int:
+    """Aggregate daily WatchEvent & ForkEvent counts as control variables."""
+    _validate_repo_fullname(repo_fullname)
+    sql = (
+        "SELECT\n"
+        "    repo_name,\n"
+        "    event_type,\n"
+        "    toDate(created_at) AS date,\n"
+        "    count() AS event_count\n"
+        "FROM github_events\n"
+        "WHERE repo_name = {repo:String}\n"
+        "  AND event_type IN {types:Array(String)}\n"
+        "  AND created_at >= {since:DateTime}\n"
+        "  AND created_at < {until:DateTime}\n"
+        "GROUP BY repo_name, event_type, date\n"
+        "ORDER BY date ASC, event_type ASC\n"
+        "FORMAT CSVWithNames"
+    )
+    params = {
+        "repo": repo_fullname,
+        "types": format_ch_array_param(POPULARITY_EVENT_TYPES),
+        "since": format_ch_datetime(since_dt),
+        "until": format_ch_datetime(until_dt),
+    }
+    return client.stream_to_file(sql, output_path, params=params, fmt="CSVWithNames")
+
+
+def assemble_chunks_to_csv(chunk_files: List[str], final_output_path: str) -> int:
+    """Stream multiple CSV chunk files into a single ordered CSV file with one header."""
+    os.makedirs(os.path.dirname(os.path.abspath(final_output_path)), exist_ok=True)
+    tmp_final = f"{final_output_path}.tmp"
+
+    total_data_rows = 0
+    wrote_header = False
+
+    with open(tmp_final, "w", encoding="utf-8", newline="") as out_f:
+        for chunk_file in chunk_files:
+            if not os.path.exists(chunk_file):
+                raise FileNotFoundError(f"Missing chunk file: {chunk_file}")
+            rows_in_chunk = _count_csv_data_rows(chunk_file)
+            with open(chunk_file, "r", encoding="utf-8", newline="") as in_f:
+                header = in_f.readline()
+                if not header:
                     continue
-                parts = line.split("\x00", 4)
-                if len(parts) == 5:
-                    commits.append({
-                        "sha": parts[0],
-                        "author_name": parts[1],
-                        "author_email": parts[2],
-                        "date_str": parts[3],
-                        "message": parts[4],
-                    })
-        return commits
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+                if not wrote_header:
+                    out_f.write(header if header.endswith("\n") else header + "\n")
+                    wrote_header = True
+                if rows_in_chunk > 0:
+                    shutil.copyfileobj(in_f, out_f, length=65536)
+                    total_data_rows += rows_in_chunk
+
+        if not wrote_header:
+            header_cols = ",".join(f'"{c}"' for c in EXPORT_COLUMNS)
+            out_f.write(header_cols + "\n")
+
+    os.replace(tmp_final, final_output_path)
+    return total_data_rows
 
 
-def make_push_events(commits, repo_fullname):
-    """Convert raw commit dicts into PushEvent records."""
-    events = []
-    for c in commits:
-        dt = parse_dt(c["date_str"])
-        created_at = _format_dt(dt)
-        date_only = created_at.split(" ")[0]
+def assemble_chunks_to_parquet(chunk_files: List[str], final_output_path: str) -> int:
+    """Assemble CSV chunks into a single Parquet file."""
+    os.makedirs(os.path.dirname(os.path.abspath(final_output_path)), exist_ok=True)
+    tmp_final = f"{final_output_path}.tmp"
 
-        payload_dict = {
-            "push_id": int(c["sha"][:8], 16),
-            "size": 1,
-            "distinct_size": 1,
-            "commits": [{
-                "sha": c["sha"],
-                "author": {"email": c["author_email"], "name": c["author_name"]},
-                "message": c["message"],
-                "distinct": True,
-                "url": f"https://api.github.com/repos/{repo_fullname}/commits/{c['sha']}",
-            }],
-        }
-        payload_str = json.dumps(payload_dict, ensure_ascii=False)
+    dfs = []
+    total_rows = 0
+    for chunk_file in chunk_files:
+        if not os.path.exists(chunk_file):
+            raise FileNotFoundError(f"Missing chunk file: {chunk_file}")
+        if os.path.getsize(chunk_file) == 0:
+            continue
+        df = pd.read_csv(chunk_file, dtype=str, keep_default_na=False)
+        if not df.empty:
+            total_rows += len(df)
+            dfs.append(df)
 
-        events.append({
-            "type": "PushEvent",
-            "payload": payload_str,
-            "contributor": c["author_name"],
-            "created_at": created_at,
-            "created_at_dt": dt,
-            "date": date_only,
-            "event_content": payload_str,
-        })
-    return events
-
-
-def get_github_issues_and_prs(repo_fullname, since_dt, until_dt):
-    """Fetch Issues and PRs from the GitHub API.
-
-    Note: To avoid deep pagination limits (422 errors after ~100 pages),
-    this function sorts by ``updated_at`` and slides the ``since`` window
-    forward periodically. Client-side filtering ensures only events
-    created within the [since_dt, until_dt] range are kept.
-    """
-    print("Fetching Issues and PRs from GitHub API...")
-    api_headers = _build_headers()
-    url = f"https://api.github.com/repos/{repo_fullname}/issues"
-    params = {
-        "state": "all",
-        "per_page": API_PAGE_SIZE,
-        "sort": "updated",
-        "direction": "asc",
-    }
-    if since_dt:
-        params["since"] = since_dt.isoformat()
-
-    events = []
-    seen_ids = set()
-    page = 1
-
-    while True:
-        params["page"] = page
-        response = _api_get(url, api_headers, params)
-        if response.status_code != 200:
-            print(f"Failed to fetch issues: {response.status_code} {response.text[:200]}")
-            break
-
-        data = response.json()
-        if not data:
-            break
-
-        for item in data:
-            item_id = item["id"]
-            if item_id in seen_ids:
-                continue
-            seen_ids.add(item_id)
-
-            dt_created = parse_dt(item["created_at"])
-
-            # We cannot break early because we are sorted by updated_at.
-            # An issue created long ago might be updated today.
-            if until_dt and dt_created > until_dt:
-                continue
-            if since_dt and dt_created < since_dt:
-                continue
-
-            created_at_formatted = _format_dt(dt_created)
-            date_only = created_at_formatted.split(" ")[0]
-            contributor = item["user"]["login"] if item.get("user") else "ghost"
-
-            if "pull_request" in item:
-                event_type = "PullRequestEvent"
-                payload_dict = {
-                    "action": "opened",
-                    "number": item["number"],
-                    "pull_request": {
-                        "url": item.get("pull_request", {}).get("html_url", ""),
-                        "title": item.get("title", ""),
-                        "user": {"login": contributor},
-                    },
-                }
-            else:
-                event_type = "IssuesEvent"
-                payload_dict = {
-                    "action": "opened",
-                    "issue": {
-                        "url": item.get("html_url", ""),
-                        "title": item.get("title", ""),
-                        "user": {"login": contributor},
-                    },
-                }
-
-            payload_str = json.dumps(payload_dict, ensure_ascii=False)
-            events.append({
-                "type": event_type,
-                "payload": payload_str,
-                "contributor": contributor,
-                "created_at": created_at_formatted,
-                "created_at_dt": dt_created,
-                "date": date_only,
-                "event_content": payload_str,
-            })
-
-        if len(data) < API_PAGE_SIZE:
-            break
-
-        # Time-Window Checkpoint: slide the window forward to avoid 422 limit
-        if page >= 90:
-            last_updated = data[-1]["updated_at"]
-            if params.get("since") == last_updated:
-                # Fallback: too many items with the exact same timestamp.
-                # We must increment the page instead of resetting, or we'll infinite loop.
-                page += 1
-            else:
-                params["since"] = last_updated
-                page = 1
-        else:
-            page += 1
-
-    return events
-
-
-def get_github_comments(repo_fullname, since_dt, until_dt):
-    """Fetch Issue Comments from the GitHub API.
-
-    Note: To avoid deep pagination limits (422 errors after ~300 pages),
-    this function sorts by ``updated_at`` and slides the ``since`` window
-    forward periodically.
-    """
-    print("Fetching Issue Comments from GitHub API...")
-    api_headers = _build_headers()
-    url = f"https://api.github.com/repos/{repo_fullname}/issues/comments"
-    params = {
-        "per_page": API_PAGE_SIZE,
-        "sort": "updated",
-        "direction": "asc",
-    }
-    if since_dt:
-        params["since"] = since_dt.isoformat()
-
-    events = []
-    seen_ids = set()
-    page = 1
-
-    while True:
-        params["page"] = page
-        response = _api_get(url, api_headers, params)
-        if response.status_code != 200:
-            print(f"Failed to fetch comments: {response.status_code} {response.text[:200]}")
-            break
-
-        data = response.json()
-        if not data:
-            break
-
-        for item in data:
-            item_id = item["id"]
-            if item_id in seen_ids:
-                continue
-            seen_ids.add(item_id)
-
-            dt_created = parse_dt(item["created_at"])
-
-            if until_dt and dt_created > until_dt:
-                continue
-            if since_dt and dt_created < since_dt:
-                continue
-
-            created_at_formatted = _format_dt(dt_created)
-            date_only = created_at_formatted.split(" ")[0]
-            contributor = item["user"]["login"] if item.get("user") else "ghost"
-            body = item.get("body", "") or ""
-
-            payload_dict = {
-                "action": "created",
-                "issue": {
-                    "url": item.get("issue_url", ""),
-                },
-                "comment": {
-                    "body": body[:200] + "..." if len(body) > 200 else body,
-                    "user": {"login": contributor},
-                },
-            }
-
-            payload_str = json.dumps(payload_dict, ensure_ascii=False)
-            events.append({
-                "type": "IssueCommentEvent",
-                "payload": payload_str,
-                "contributor": contributor,
-                "created_at": created_at_formatted,
-                "created_at_dt": dt_created,
-                "date": date_only,
-                "event_content": payload_str,
-            })
-
-        if len(data) < API_PAGE_SIZE:
-            break
-
-        # Time-Window Checkpoint: slide the window forward to avoid 422 limit
-        if page >= 90:
-            last_updated = data[-1]["updated_at"]
-            if params.get("since") == last_updated:
-                # Fallback: too many items with the exact same timestamp.
-                # We must increment the page instead of resetting, or we'll infinite loop.
-                page += 1
-            else:
-                params["since"] = last_updated
-                page = 1
-        else:
-            page += 1
-
-    return events
-
-
-def get_github_projects(projects_url, amount):
-    """Return the first *amount* projects shown on a GitHub projects listing.
-
-    Warning: This function scrapes GitHub HTML and may break if GitHub changes
-    its front-end markup.
-    """
-    if not isinstance(amount, int) or isinstance(amount, bool):
-        raise TypeError("amount must be an integer")
-    if amount < 0:
-        raise ValueError("amount must be non-negative")
-    if amount == 0:
-        return []
-
-    parsed_url = urlsplit(projects_url)
-    if parsed_url.scheme not in {"http", "https"} or parsed_url.netloc.lower() not in {
-        "github.com",
-        "www.github.com",
-    }:
-        raise ValueError("projects_url must be an http(s) URL on github.com")
-
-    class ProjectLinkParser(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.projects = []
-            self.current_project = None
-
-        def handle_starttag(self, tag, attrs):
-            if tag != "a" or self.current_project is not None:
-                return
-
-            href = dict(attrs).get("href", "")
-            path_parts = urlsplit(href).path.rstrip("/").split("/")
-            if (
-                len(path_parts) == 5
-                and path_parts[1] in {"orgs", "users"}
-                and path_parts[3] == "projects"
-                and path_parts[4].isdigit()
-            ):
-                self.current_project = {
-                    "url": urljoin(projects_url, href),
-                    "name_parts": [],
-                }
-
-        def handle_data(self, data):
-            if self.current_project is not None:
-                self.current_project["name_parts"].append(data)
-
-        def handle_endtag(self, tag):
-            if tag == "a" and self.current_project is not None:
-                name = " ".join("".join(self.current_project["name_parts"]).split())
-                if name:
-                    self.projects.append({
-                        "name": name,
-                        "url": self.current_project["url"],
-                    })
-                self.current_project = None
-
-    # Do NOT send auth token for HTML page fetches
-    page_headers = _build_headers(include_token=False)
-    page_headers["Accept"] = "text/html"
-    response = requests.get(projects_url, headers=page_headers, timeout=15)
-    response.raise_for_status()
-
-    parser = ProjectLinkParser()
-    parser.feed(response.text)
-    return parser.projects[:amount]
-
-
-def get_repos_from_project(project_url):
-    """Extract all repository fullnames linked to a GitHub Project V2.
-
-    Parses *project_url* (e.g.
-    ``https://github.com/orgs/microsoft/projects/5``) to determine the
-    owner type (``orgs`` → organization, ``users`` → user) and project
-    number, then queries the GitHub **GraphQL API** to walk every item
-    in the project and collect the ``repository.nameWithOwner`` from
-    each linked Issue or Pull Request.
-
-    Returns a **sorted, deduplicated** list of ``"owner/repo"`` strings.
-
-    Requires ``GITHUB_TOKEN`` environment variable with the ``project``
-    (read) scope.  Raises ``RuntimeError`` on API errors.
-    """
-    # ── Parse project URL ──────────────────────────────────────────
-    parsed = urlsplit(project_url)
-    parts = parsed.path.rstrip("/").split("/")
-    # Expected: ['', 'orgs'|'users', '<login>', 'projects', '<number>']
-    if (
-        len(parts) != 5
-        or parts[1] not in {"orgs", "users"}
-        or parts[3] != "projects"
-        or not parts[4].isdigit()
-    ):
-        raise ValueError(
-            f"Cannot parse project URL '{project_url}'. "
-            "Expected format: https://github.com/orgs/<login>/projects/<number> "
-            "or https://github.com/users/<login>/projects/<number>"
-        )
-
-    owner_kind = parts[1]  # "orgs" or "users"
-    login = parts[2]
-    project_number = int(parts[4])
-
-    # ── Build GraphQL query ────────────────────────────────────────
-    # Step 1: determine the root field based on owner type
-    if owner_kind == "orgs":
-        root_field = "organization"
+    if dfs:
+        combined = pd.concat(dfs, ignore_index=True)
     else:
-        root_field = "user"
+        combined = pd.DataFrame(columns=list(EXPORT_COLUMNS))
 
-    query = """
-    query($login: String!, $number: Int!, $cursor: String) {
-      ROOT(login: $login) {
-        projectV2(number: $number) {
-          items(first: 100, after: $cursor) {
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            nodes {
-              content {
-                ... on Issue {
-                  repository { nameWithOwner }
-                }
-                ... on PullRequest {
-                  repository { nameWithOwner }
-                }
-              }
-            }
-          }
-        }
-      }
+    combined.to_parquet(tmp_final, engine="fastparquet", index=False)
+    os.replace(tmp_final, final_output_path)
+    return total_rows
+
+
+def extract_repo_events(
+    client: ClickHouseClient,
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    output_dir: str,
+    *,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+    max_chunk_rows: int = DEFAULT_MAX_CHUNK_ROWS,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+    resume: bool = True,
+    fmt: str = "csv",
+) -> Dict[str, Any]:
+    """Execute complete chunked extraction pipeline for a single repository."""
+    _validate_repo_fullname(repo_fullname)
+    repo_clean = repo_fullname.replace("/", "_")
+    work_dir = os.path.join(output_dir, f"._chunks_{repo_clean}")
+    os.makedirs(work_dir, exist_ok=True)
+
+    sig = compute_query_signature(repo_fullname, since_dt, until_dt, event_types, EXPORT_COLUMNS)
+    manifest_path = os.path.join(work_dir, "_manifest.json")
+    manifest = RepoExtractionManifest(manifest_path, sig)
+    if not resume:
+        manifest.windows = {}
+
+    initial_windows = plan_repo_windows(
+        client, repo_fullname, since_dt, until_dt, max_chunk_rows, max_chunk_bytes, event_types
+    )
+
+    planned_rows_total = sum(w.planned_rows for w in initial_windows)
+    window_queue: List[TimeWindow] = list(initial_windows)
+    completed_chunk_files: List[str] = []
+    failed_windows: List[Dict[str, Any]] = []
+
+    while window_queue:
+        win = window_queue.pop(0)
+        chunk_file = os.path.join(work_dir, f"{win.window_id}.csv")
+
+        if manifest.is_done(win.window_id) and os.path.exists(chunk_file):
+            completed_chunk_files.append(chunk_file)
+            continue
+
+        if win.planned_rows == 0 and win in initial_windows:
+            # Known empty window from monthly planning: skip network call
+            continue
+
+        sql, params = build_events_chunk_query(
+            repo_fullname, win.since_dt, win.until_dt, win.event_types, fmt="CSVWithNames"
+        )
+        try:
+            rows = client.stream_to_file(
+                sql,
+                chunk_file,
+                params=params,
+                expected_rows=win.planned_rows if win.planned_rows > 0 else None,
+                fmt="CSVWithNames",
+            )
+            manifest.mark_done(win.window_id, chunk_file, rows)
+            completed_chunk_files.append(chunk_file)
+        except ClickHouseError as e:
+            if e.too_large:
+                # Subdivide on the fly
+                try:
+                    w1, w2 = split_window_in_half(win)
+                    window_queue.insert(0, w2)
+                    window_queue.insert(0, w1)
+                    continue
+                except RuntimeError:
+                    pass
+            manifest.mark_failed(win.window_id, str(e))
+            failed_windows.append({"window_id": win.window_id, "error": str(e)})
+
+    # Assemble chunks if no failures
+    written_rows = 0
+    final_ext = "parquet" if fmt == "parquet" else "csv"
+    final_file = os.path.join(output_dir, f"{repo_clean}.{final_ext}")
+
+    if not failed_windows:
+        if fmt == "parquet":
+            written_rows = assemble_chunks_to_parquet(completed_chunk_files, final_file)
+        else:
+            written_rows = assemble_chunks_to_csv(completed_chunk_files, final_file)
+
+    # Popularity daily
+    pop_file = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
+    try:
+        extract_repo_popularity_daily(client, repo_fullname, since_dt, until_dt, pop_file)
+    except Exception as e:
+        warnings.warn(f"Failed to extract popularity daily for {repo_fullname}: {e}", RuntimeWarning)
+
+    return {
+        "repo": repo_fullname,
+        "planned_rows": planned_rows_total,
+        "written_rows": written_rows,
+        "failed_windows": len(failed_windows),
+        "status": "success" if not failed_windows else "failed",
+        "output_file": final_file if not failed_windows else None,
     }
-    """.replace("ROOT", root_field)
-
-    # ── Paginate through all items ─────────────────────────────────
-    api_headers = _build_headers(include_token=True)
-    if "Authorization" not in api_headers:
-        raise RuntimeError(
-            "GITHUB_TOKEN environment variable is required for GraphQL API "
-            "access. Set it to a personal access token with the 'project' "
-            "(read) scope."
-        )
-    api_headers["Accept"] = "application/json"
-    graphql_url = "https://api.github.com/graphql"
-
-    repo_names = set()
-    cursor = None
-
-    while True:
-        variables = {"login": login, "number": project_number, "cursor": cursor}
-        payload = {"query": query, "variables": variables}
-
-        resp = requests.post(
-            graphql_url, headers=api_headers, json=payload, timeout=30,
-        )
-
-        # Rate-limit retry (same logic as _check_rate_limit / _api_get)
-        if resp.status_code == 403 and _check_rate_limit(resp):
-            resp = requests.post(
-                graphql_url, headers=api_headers, json=payload, timeout=30,
-            )
-
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"GraphQL request failed ({resp.status_code}): {resp.text[:300]}"
-            )
-
-        body = resp.json()
-        if "errors" in body:
-            raise RuntimeError(f"GraphQL errors: {body['errors']}")
-
-        project_data = body.get("data", {}).get(root_field, {}).get("projectV2")
-        if project_data is None:
-            raise RuntimeError(
-                f"Project not found: {login}/projects/{project_number}. "
-                "Check that GITHUB_TOKEN has the 'project' scope."
-            )
-
-        items = project_data["items"]
-        for node in items["nodes"]:
-            content = node.get("content")
-            if content and "repository" in content:
-                repo_names.add(content["repository"]["nameWithOwner"])
-
-        if not items["pageInfo"]["hasNextPage"]:
-            break
-        cursor = items["pageInfo"]["endCursor"]
-
-    return sorted(repo_names)
 
 
-def get_repos_from_list(repo_list_url, amount):
-    """Extract up to ``amount`` repositories from an org or user URL.
-
-    Parses *repo_list_url* (e.g.
-    ``https://github.com/orgs/microsoft/repositories`` or
-    ``https://github.com/microsoft?tab=repositories``) to determine the
-    owner type and login, then queries the GitHub REST API to fetch
-    repositories, sorted by most recently updated.
-
-    Returns a list of ``"owner/repo"`` strings.
-    """
+# ---------------------------------------------------------------------------
+# MVP-4: Org Repo Selection & Global Coverage Daily
+# ---------------------------------------------------------------------------
+def parse_org_or_user_from_url(repo_list_url: str) -> Tuple[str, str]:
+    """Parse owner type ('org' or 'user') and login from GitHub URL."""
     parsed = urlsplit(repo_list_url)
     parts = [p for p in parsed.path.split("/") if p]
-
     if len(parts) >= 3 and parts[0] == "orgs" and parts[2] == "repositories":
-        owner_kind = "orgs"
-        login = parts[1]
-    elif len(parts) >= 1:
-        # Handles https://github.com/login and https://github.com/login?tab=repositories
-        owner_kind = "users"
-        login = parts[0]
-    else:
-        raise ValueError(
-            f"Cannot parse repo list URL '{repo_list_url}'. "
-            "Expected format: https://github.com/orgs/<login>/repositories "
-            "or https://github.com/<login>?tab=repositories"
-        )
+        return "org", parts[1]
+    if len(parts) >= 1:
+        return "user", parts[0]
+    raise ValueError(
+        f"Cannot parse repo list URL '{repo_list_url}'. "
+        "Expected format: https://github.com/orgs/<login>/repositories "
+        "or https://github.com/<login>?tab=repositories"
+    )
 
-    api_headers = _build_headers(include_token=True)
+
+def fetch_github_candidate_repos(
+    owner_kind: str,
+    login: str,
+    max_candidates: int = 50,
+    session: Optional[requests.Session] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch repos from GitHub Search API sorted by stars desc, excluding forks/archived."""
+    sess = session or requests.Session()
     api_url = "https://api.github.com/search/repositories"
-
-    q_param = f"org:{login}" if owner_kind == "orgs" else f"user:{login}"
-
-    # Omitting 'sort' and 'direction' defaults to 'best match' (relevance)
+    q_param = f"{owner_kind}:{login} fork:false archived:false"
     params = {
         "q": q_param,
-        "per_page": min(API_PAGE_SIZE, amount),
+        "sort": "stars",
+        "order": "desc",
+        "per_page": min(100, max_candidates),
     }
-
-    repo_names = []
-    page = 1
-
-    print(f"Fetching up to {amount} repositories for {login} by relevance...")
-
-    while len(repo_names) < amount:
-        params["page"] = page
-        response = _api_get(api_url, api_headers, params)
-
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"API request failed ({response.status_code}): {response.text[:200]}"
-            )
-
-        data = response.json()
-        items = data.get("items", [])
-
-        if not items:
-            break
-
-        for item in items:
-            repo_names.append(item["full_name"])
-            if len(repo_names) >= amount:
-                break
-
-        if len(items) < params["per_page"]:
-            break
-
-        page += 1
-
-    return repo_names
+    headers = _build_github_headers(include_token=True)
+    resp = sess.get(api_url, headers=headers, params=params, timeout=20)
+    if resp.status_code != 200:
+        raise RuntimeError(f"GitHub Search API failed ({resp.status_code}): {resp.text[:200]}")
+    data = resp.json()
+    items = data.get("items", [])
+    candidates = []
+    for item in items:
+        candidates.append({
+            "full_name": item["full_name"],
+            "stars": item.get("stargazers_count", 0),
+            "created_at": item.get("created_at", ""),
+            "pushed_at": item.get("pushed_at", ""),
+            "archived": item.get("archived", False),
+            "fork": item.get("fork", False),
+            "language": item.get("language") or "",
+            "topics": ",".join(item.get("topics", [])),
+        })
+    return candidates
 
 
-def extract_events_from_clickhouse(repo_fullname, since_str, until_str):
-    """Fetch events extremely fast from ClickHouse public github_events dataset."""
-    url = "https://play.clickhouse.com/?user=play"
+def filter_and_select_org_repos(
+    client: ClickHouseClient,
+    candidates: List[Dict[str, Any]],
+    target_amount: int,
+    since_dt: datetime,
+    until_dt: datetime,
+    min_pr_events_last24m: int = 200,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Filter candidates using a single ClickHouse aggregation query."""
+    if not candidates:
+        return [], []
 
-    where_clauses = [f"repo_name = '{repo_fullname}'"]
+    repo_names = [c["full_name"] for c in candidates]
+    last24m_start = until_dt - timedelta(days=730)
 
-    if since_str:
-        since_dt = parse_dt(since_str)
-        since_formatted = since_dt.strftime("%Y-%m-%d %H:%M:%S")
-        where_clauses.append(f"created_at >= '{since_formatted}'")
+    sql = (
+        "SELECT\n"
+        "    repo_name,\n"
+        "    count() AS total_events,\n"
+        "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS pr_24m\n"
+        "FROM github_events\n"
+        "WHERE repo_name IN {repos:Array(String)}\n"
+        "  AND created_at >= {since:DateTime}\n"
+        "  AND created_at < {until:DateTime}\n"
+        "GROUP BY repo_name\n"
+        "FORMAT TSV"
+    )
+    params = {
+        "repos": format_ch_array_param(repo_names),
+        "since": format_ch_datetime(since_dt),
+        "until": format_ch_datetime(until_dt),
+        "since_24m": format_ch_datetime(last24m_start),
+    }
+    raw = client.query_text(sql, params)
+    ch_stats = {}
+    for line in raw.strip().split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            ch_stats[parts[0].strip()] = (int(parts[1].strip()), int(parts[2].strip()))
 
-    if until_str:
-        until_dt = parse_dt(until_str)
-        until_formatted = until_dt.strftime("%Y-%m-%d %H:%M:%S")
-        where_clauses.append(f"created_at < '{until_formatted}'")
+    manifest_rows = []
+    selected = []
 
-    where_sql = " AND ".join(where_clauses)
+    for c in candidates:
+        name = c["full_name"]
+        tot, pr24 = ch_stats.get(name, (0, 0))
+        is_active = pr24 >= min_pr_events_last24m
+        will_select = is_active and (len(selected) < target_amount)
 
-    # query = f"""
-    # SELECT
-    #   event_type AS type,
-    #   actor_login AS contributor,
-    #   created_at,
-    #   action,
-    #   number,
-    #   title,
-    #   body,
-    #   state,
-    #   additions,
-    #   deletions
-    # FROM github_events
-    # WHERE {where_sql}
-    # ORDER BY created_at ASC
-    # FORMAT CSVWithNames
-    # """
+        reason = "selected" if will_select else ("low_pr_activity" if not is_active else "target_amount_reached")
+        row = dict(c)
+        row["ch_events_in_window"] = tot
+        row["ch_pr_events_last24m"] = pr24
+        row["selected"] = will_select
+        row["reason"] = reason
 
-    query = f"""
-    SELECT *
-    FROM github_events
-    WHERE {where_sql}
-    ORDER BY created_at ASC
-    FORMAT CSVWithNames
-    """
+        manifest_rows.append(row)
+        if will_select:
+            selected.append(row)
 
-    print(f"Querying ClickHouse public dataset for {repo_fullname}...")
-
-    # We use requests directly for the HTTP POST query
-    response = requests.post(url, data=query.encode('utf-8'), timeout=120)
-    if response.status_code != 200:
-        raise RuntimeError(f"ClickHouse query failed ({response.status_code}): {response.text[:200]}")
-
-    import io
-    if not response.text.strip():
-        return pd.DataFrame()
-
-    df = pd.read_csv(io.StringIO(response.text), dtype=str)
-
-    # Add 'date' column to match the format of original script
-    if not df.empty and 'created_at' in df.columns:
-        df['date'] = df['created_at'].str.split(' ').str[0].todatetime()
-
-    return df
+    return selected, manifest_rows
 
 
-def _extract_github_events(repo_fullname, since_str, until_str):
-    _validate_repo_fullname(repo_fullname)
-    since_dt = parse_dt(since_str) if since_str else None
-    until_dt = parse_dt(until_str) if until_str else None
+def save_selection_manifest(manifest_rows: List[Dict[str, Any]], output_path: str) -> None:
+    """Save selection metadata to CSV for reproducibility."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    fieldnames = [
+        "full_name",
+        "stars",
+        "created_at",
+        "pushed_at",
+        "archived",
+        "fork",
+        "language",
+        "topics",
+        "ch_events_in_window",
+        "ch_pr_events_last24m",
+        "selected",
+        "reason",
+    ]
+    with open(output_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in manifest_rows:
+            writer.writerow({k: r.get(k, "") for k in fieldnames})
 
-    # 1. Extract commits from git log
-    commits = get_git_commits(repo_fullname, since_str, until_str)
-    push_events = make_push_events(commits, repo_fullname)
-    print(f"Extracted {len(push_events)} PushEvents from git commits.")
 
-    # 2. Extract Issues & PRs from GitHub API
-    issue_events = get_github_issues_and_prs(repo_fullname, since_dt, until_dt)
-    print(f"Extracted {len(issue_events)} Issues/PullRequests from GitHub API.")
+def generate_archive_coverage_daily(
+    client: ClickHouseClient,
+    since_dt: datetime,
+    until_dt: datetime,
+    output_path: str,
+) -> int:
+    """Generate daily event coverage file to distinguish missing days from zero activity."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
-    # 3. Extract Comments from GitHub API
-    comment_events = get_github_comments(repo_fullname, since_dt, until_dt)
-    print(f"Extracted {len(comment_events)} IssueComments from GitHub API.")
+    # Query yearly chunks to avoid max_rows_to_read limit
+    daily_counts: Dict[str, int] = {}
+    curr_start = since_dt
+    while curr_start < until_dt:
+        curr_end = min(curr_start + timedelta(days=365), until_dt)
+        sql = (
+            "SELECT toDate(created_at) AS d, count() AS c\n"
+            "FROM github_events\n"
+            "WHERE created_at >= {since:DateTime}\n"
+            "  AND created_at < {until:DateTime}\n"
+            "GROUP BY d ORDER BY d ASC\n"
+            "FORMAT TSV"
+        )
+        params = {
+            "since": format_ch_datetime(curr_start),
+            "until": format_ch_datetime(curr_end),
+        }
+        raw = client.query_text(sql, params)
+        for line in raw.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                daily_counts[parts[0].strip()] = int(parts[1].strip())
+        curr_start = curr_end
 
-    # Merge and sort by actual datetime objects (not string comparison)
-    all_events = push_events + issue_events + comment_events
-    all_events = sorted(all_events, key=lambda x: x["created_at_dt"])
+    # Construct dense daily calendar
+    all_days = []
+    d_ptr = datetime(since_dt.year, since_dt.month, since_dt.day, tzinfo=timezone.utc)
+    until_d = datetime(until_dt.year, until_dt.month, until_dt.day, tzinfo=timezone.utc)
+    while d_ptr < until_d:
+        d_str = d_ptr.strftime("%Y-%m-%d")
+        c = daily_counts.get(d_str, 0)
+        all_days.append({"date": d_str, "total_events": c})
+        d_ptr += timedelta(days=1)
 
-    # Drop the intermediate datetime column before saving
-    for evt in all_events:
-        del evt["created_at_dt"]
-
-    # Save results
-    df = pd.DataFrame(all_events)
-
-    return df
-
-def _save_events_to_csv(df, output_path):
-    if len(df) > 0:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        df.to_csv(output_path, index=False)
-        print(f"\nAll events successfully extracted and saved to: {output_path}")
+    df = pd.DataFrame(all_days)
+    if not df.empty:
+        # 14-day rolling median
+        df["rolling_median"] = df["total_events"].rolling(14, min_periods=1, center=True).median()
+        df["ratio_to_median"] = df["total_events"] / df["rolling_median"].replace(0, 1)
+        df["is_missing"] = df["total_events"] == 0
+        df["is_low"] = (df["total_events"] > 0) & (df["ratio_to_median"] < 0.25)
     else:
-        print("\nNo events found in the specified time period.")
+        df["rolling_median"] = 0
+        df["ratio_to_median"] = 0.0
+        df["is_missing"] = True
+        df["is_low"] = False
 
-    print(f"Total events extracted: {len(df)}")
+    df.to_csv(output_path, index=False)
+    return len(df)
 
-    # if len(df) > 0:
-    #     print("\nPreview of extracted events:")
-    #     with pd.option_context("display.max_columns", None, "display.width", 1000):
-    #         print(df.head(5)[["type", "contributor", "created_at", "date"]])
 
 # ---------------------------------------------------------------------------
-# CLI entry point
+# MVP-5: CLI Entry Point
 # ---------------------------------------------------------------------------
-
-def main():
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Extract GitHub Events for a specified period.",
+        description="Extract GitHub Archive events from ClickHouse Play instance for software team performance research.",
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--repo",
+        type=str,
+        help="Repository full name, e.g. 'microsoft/vscode'",
+    )
+    group.add_argument(
+        "--repo_list_url",
+        type=str,
+        help="GitHub URL for org or user repositories, e.g. 'https://github.com/orgs/microsoft/repositories'",
+    )
+
+    parser.add_argument(
+        "--repo_amount",
+        type=int,
+        default=10,
+        help="Number of active repositories to extract when using --repo_list_url (default: 10)",
     )
     parser.add_argument(
-        "--repo_list_url", default=None,
-        help="URL to a GitHub organization or user repository list, e.g., 'https://github.com/orgs/microsoft/repositories'",
+        "--since",
+        type=str,
+        default=DEFAULT_SINCE,
+        help=f"Extraction start time in UTC ISO 8601 (default: {DEFAULT_SINCE})",
     )
     parser.add_argument(
-        "--repo_amount", type=int, default=10,
-        help="Number of repositories to extract when using --repo_list_url (default: 10)",
+        "--until",
+        type=str,
+        default=DEFAULT_UNTIL,
+        help=f"Extraction end time in UTC ISO 8601 (default: {DEFAULT_UNTIL})",
     )
     parser.add_argument(
-        "--save_separately", type=str, default="True",
-        choices=["True", "False", "true", "false"],
-        help="If True, save each repo's events to a separate CSV file named <repo_name>.csv when using --repo_list_url (default: True). If False, combines them into the file specified by --output.",
+        "--output_dir",
+        type=str,
+        required=True,
+        help="Target output directory for extracted datasets, logs, and manifests",
     )
     parser.add_argument(
-        "--repo", required=None,
-        help="Repository full name, e.g., 'ohs-foundation/android-fhir'",
+        "--format",
+        choices=["csv", "parquet"],
+        default="parquet",
+        help="Output dataset file format (default: parquet)",
     )
     parser.add_argument(
-        "--use_clickhouse", action="store_true",
-        help="Use ClickHouse public dataset for extremely fast event extraction containing 100%% of event types (Option B).",
+        "--chunk_rows",
+        type=int,
+        default=DEFAULT_MAX_CHUNK_ROWS,
+        help=f"Maximum planned rows per chunk (default: {DEFAULT_MAX_CHUNK_ROWS})",
     )
     parser.add_argument(
-        "--since", default=None,
-        help="Start time (ISO 8601), e.g., '2012-01-01T00:00:00Z'",
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable resume from previous chunk progress (default: --resume)",
     )
-    parser.add_argument(
-        "--until", default=None,
-        help="End time (ISO 8601), e.g., '2026-12-21T14:26:09Z'",
-    )
-    parser.add_argument("--output", help="Output CSV path or directory (required with --repo or when --save_separately=True)")
-    args = parser.parse_args()
 
-    save_separately = args.save_separately.lower() == "true"
+    return parser.parse_args(argv)
 
-    provided_modes = sum([
-        args.repo is not None,
-        args.repo_list_url is not None
-    ])
 
-    if provided_modes != 1:
-        parser.error("Specify exactly one of --repo, --project_url, or --repo_list_url.")
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
 
-    if args.repo_list_url:
-        if not args.output:
-            parser.error("--output is required with --repo_list_url (specifies directory if --save_separately=True, else file path).")
+    since_dt = parse_dt(args.since)
+    until_dt = parse_dt(args.until)
+    if since_dt is None or until_dt is None:
+        print("Error: Invalid datetime for --since or --until.", file=sys.stderr)
+        return 1
+    if since_dt >= until_dt:
+        print(f"Error: --since ({since_dt}) must be strictly earlier than --until ({until_dt}).", file=sys.stderr)
+        return 1
 
-        repos = get_repos_from_list(args.repo_list_url, args.repo_amount)
-        print(f"\nFound {len(repos)} repositories to process.")
+    client = ClickHouseClient()
+    os.makedirs(args.output_dir, exist_ok=True)
 
-        all_dfs = []
-        for i, repo_fullname in enumerate(repos, 1):
-            print(f"\n[{i}/{len(repos)}] Extracting events for repository: {repo_fullname}")
-            try:
-                if args.use_clickhouse:
-                    df = extract_events_from_clickhouse(repo_fullname, args.since, args.until)
-                else:
-                    df = _extract_github_events(repo_fullname, args.since, args.until)
+    # 1. Generate or check global archive coverage daily if in base directory
+    coverage_file = os.path.join(args.output_dir, "_archive_coverage_daily.csv")
+    if not os.path.exists(coverage_file):
+        print(f"Generating global archive coverage file at {coverage_file}...")
+        try:
+            generate_archive_coverage_daily(client, since_dt, until_dt, coverage_file)
+        except Exception as e:
+            warnings.warn(f"Failed to generate global archive coverage: {e}", RuntimeWarning)
 
-                if save_separately:
-                    # Determine output file name based on repo name
-                    repo_name = repo_fullname.split("/")[-1]
-                    # args.output is treated as a directory if save_separately is True
-                    out_dir = args.output
-                    if not out_dir.endswith("/"):
-                        out_dir += "/"
-                    out_path = os.path.join(out_dir, f"{repo_name}.csv")
-                    _save_events_to_csv(df, out_path)
-                else:
-                    all_dfs.append(df)
-            except Exception as e:
-                print(f"Error processing {repo_fullname}: {e}")
+    repos_to_extract: List[str] = []
 
-        if not save_separately and all_dfs:
-            combined_df = pd.concat(all_dfs, ignore_index=True)
-            # Sort combined data
-            if "created_at" in combined_df.columns:
-                combined_df = combined_df.sort_values(by="created_at")
-            print(f"\nSaving combined events from all repositories...")
-            _save_events_to_csv(combined_df, args.output)
-
+    if args.repo:
+        repos_to_extract.append(args.repo)
     else:
-        if not args.output:
-            parser.error("--output is required with --repo.")
+        # Org/User list discovery
+        kind, login = parse_org_or_user_from_url(args.repo_list_url)
+        print(f"Fetching candidate repositories for {kind}:{login} from GitHub...")
+        candidates = fetch_github_candidate_repos(kind, login, max_candidates=max(50, args.repo_amount * 3))
 
-        print(f"Extracting events for repository: {args.repo}")
-        if args.use_clickhouse:
-            df = extract_events_from_clickhouse(args.repo, args.since, args.until)
+        print(f"Filtering {len(candidates)} candidates via ClickHouse activity thresholds (last 24m PR >= 200)...")
+        selected, manifest_rows = filter_and_select_org_repos(
+            client, candidates, target_amount=args.repo_amount, since_dt=since_dt, until_dt=until_dt
+        )
+        manifest_path = os.path.join(args.output_dir, f"{login}_selection_manifest.csv")
+        save_selection_manifest(manifest_rows, manifest_path)
+        print(f"Saved selection manifest to {manifest_path} (selected {len(selected)} repos).")
+
+        repos_to_extract = [s["full_name"] for s in selected]
+
+    if not repos_to_extract:
+        print("No repositories selected for extraction.", file=sys.stderr)
+        return 1
+
+    print(f"\nStarting extraction for {len(repos_to_extract)} repositories...")
+    results = []
+    has_failure = False
+
+    for idx, repo_fullname in enumerate(repos_to_extract, 1):
+        print(f"\n[{idx}/{len(repos_to_extract)}] Processing {repo_fullname}...")
+        res = extract_repo_events(
+            client,
+            repo_fullname,
+            since_dt,
+            until_dt,
+            args.output_dir,
+            max_chunk_rows=args.chunk_rows,
+            resume=args.resume,
+            fmt=args.format,
+        )
+        results.append(res)
+        if res["status"] != "success":
+            has_failure = True
+            print(f"Extraction failed for {repo_fullname}: {res}")
         else:
-            df = _extract_github_events(args.repo, args.since, args.until)
-        _save_events_to_csv(df, args.output)
+            print(f"Completed {repo_fullname}: {res['written_rows']} rows written to {res['output_file']}")
+
+    # Print summary table
+    print("\n" + "=" * 78)
+    print(f"{'Repository':<35} | {'Planned':<10} | {'Written':<10} | {'Failed Chunks':<13} | {'Status':<8}")
+    print("-" * 78)
+    for r in results:
+        print(f"{r['repo']:<35} | {r['planned_rows']:<10} | {r['written_rows']:<10} | {r['failed_windows']:<13} | {r['status']:<8}")
+    print("=" * 78)
+
+    return 1 if has_failure else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
+
