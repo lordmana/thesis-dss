@@ -584,19 +584,32 @@ def test_extract_repo_events_on_the_fly_halving_and_resumability(tmp_path):
     )
     manifest.mark_done(full_win.window_id, str(full_chunk_path), 4)
 
-    # Session2 only provides monthly stats + popularity query; if chunk stream were called, IndexError would occur
-    session2 = FakeSession(
-        [
-            FakeResponse(text=mock_month_tsv),
-            FakeResponse(text=pop_csv),
-        ]
-    )
+    # When repo final file and popularity exist with completed manifest,
+    # repo-level idempotency skips immediately with 0 network calls.
+    session2 = FakeSession([])
     client2 = ege.ClickHouseClient(session=session2, min_interval_sec=0, sleep_fn=lambda _: None)
     res2 = ege.extract_repo_events(client2, "owner/repo", since, until, str(tmp_path), resume=True)
 
     assert res2["status"] == "success"
     assert res2["written_rows"] == 4
-    assert len(session2.calls) == 2
+    assert len(session2.calls) == 0
+
+    # If the assembled final file is deleted, it re-plans and assembles chunks with 2 calls (planning + popularity),
+    # but does NOT re-download chunks because the chunk manifest is done.
+    (tmp_path / "owner_repo.csv").unlink()
+    (tmp_path / "owner_repo_popularity_daily.csv").unlink()
+    session3 = FakeSession(
+        [
+            FakeResponse(text=mock_month_tsv),
+            FakeResponse(text=pop_csv),
+        ]
+    )
+    client3 = ege.ClickHouseClient(session=session3, min_interval_sec=0, sleep_fn=lambda _: None)
+    res3 = ege.extract_repo_events(client3, "owner/repo", since, until, str(tmp_path), resume=True)
+
+    assert res3["status"] == "success"
+    assert res3["written_rows"] == 4
+    assert len(session3.calls) == 2
 
 
 def test_assemble_multiline_csv_and_parquet(tmp_path):
@@ -626,3 +639,172 @@ def test_assemble_multiline_csv_and_parquet(tmp_path):
     df_pq = pd.read_parquet(pq_out, engine="fastparquet")
     assert len(df_pq) == 2
     assert "line 2" in df_pq.loc[0, "body"]
+
+
+# ---------------------------------------------------------------------------
+# Tests: Quota Handling, Fail-Fast, Pre-aggregation Cache & Idempotency
+# ---------------------------------------------------------------------------
+def test_quota_exceeded_error_classification_and_seconds():
+    msg = (
+        "Code: 201. DB::Exception: Quota (play) has been exceeded: "
+        "queries = 100, max: 100. Interval will end at 2026-10-23 22:45:26. "
+        "(QUOTA_EXCEEDED)"
+    )
+    retryable, too_large, quota_exceeded, retry_after_ts = ege._classify_ch_error(
+        msg, status_code=500, exc_code="201"
+    )
+    assert quota_exceeded is True
+    assert retryable is False
+    assert retry_after_ts == datetime(2026, 10, 23, 22, 45, 26, tzinfo=timezone.utc)
+
+    # Inspect text also raises ClickHouseError with quota_exceeded=True
+    with pytest.raises(ege.ClickHouseError) as exc_info:
+        ege.inspect_text_for_ch_exception(msg)
+    assert exc_info.value.quota_exceeded is True
+    assert exc_info.value.retry_after_ts == datetime(2026, 10, 23, 22, 45, 26, tzinfo=timezone.utc)
+
+
+def test_main_quota_exceeded_fail_fast_exit_code_42(monkeypatch, capsys, tmp_path):
+    quota_err = ege.ClickHouseError(
+        "Quota exceeded",
+        quota_exceeded=True,
+        retry_after_ts=datetime(2026, 10, 26, 16, 0, 0, tzinfo=timezone.utc),
+    )
+
+    def mock_query_text(self, sql, params=None):
+        raise quota_err
+
+    monkeypatch.setattr(ege.ClickHouseClient, "query_text", mock_query_text)
+    cov_file = tmp_path / "_coverage.csv"
+    cov_file.write_text("date,total_events\n2021-01-01,100\n", encoding="utf-8")
+
+    argv = [
+        "--repo", "owner/repo",
+        "--output_dir", str(tmp_path),
+        "--coverage_file", str(cov_file),
+    ]
+    exit_code = ege.main(argv)
+    assert exit_code == 42
+
+    captured = capsys.readouterr()
+    assert "[QUOTA_EXCEEDED]" in captured.err
+    assert "wait_seconds=" in captured.err
+    assert "reset_at=2026-10-26T16:00:00+00:00" in captured.err
+
+
+def test_filter_and_select_org_repos_from_stats_cache():
+    candidates = [
+        {"full_name": "org/repo_a", "stars": 100},
+        {"full_name": "org/repo_b", "stars": 200},
+    ]
+    stats_cache = {
+        "org/repo_a": (5000, 300, 5, 1500),
+        "org/repo_b": (100, 10, 1, 30),
+    }
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    # client is None; should not attempt any ClickHouse queries
+    selected, manifest = ege.filter_and_select_org_repos(
+        client=None,
+        candidates=candidates,
+        target_amount=1,
+        since_dt=since,
+        until_dt=until,
+        min_pr_events_last24m=200,
+        stats_cache=stats_cache,
+    )
+    assert len(selected) == 1
+    assert selected[0]["full_name"] == "org/repo_a"
+    assert len(manifest) == 2
+    assert manifest[1]["full_name"] == "org/repo_b"
+    assert manifest[1]["reason"] == "low_pr_activity"
+
+
+def test_main_selection_manifest_resume_avoids_github_api(monkeypatch, tmp_path):
+    org_dir = tmp_path / "testorg"
+    org_dir.mkdir(parents=True)
+    cov_file = tmp_path / "_coverage.csv"
+    cov_file.write_text("date,total_events\n2021-01-01,100\n", encoding="utf-8")
+
+    manifest_csv = org_dir / "testorg_selection_manifest.csv"
+    manifest_csv.write_text(
+        "full_name,selected,reason\n"
+        "testorg/repo1,True,selected\n"
+        "testorg/repo2,False,low_pr_activity\n",
+        encoding="utf-8",
+    )
+
+    def fail_github(*args, **kwargs):
+        raise AssertionError("fetch_github_candidate_repos should not be called when manifest exists!")
+
+    monkeypatch.setattr(ege, "fetch_github_candidate_repos", fail_github)
+
+    def mock_extract(client, repo, since, until, output_dir, **kwargs):
+        return {
+            "repo": repo,
+            "planned_rows": 10,
+            "written_rows": 10,
+            "failed_windows": 0,
+            "status": "success",
+            "output_file": str(Path(output_dir) / "repo.csv"),
+        }
+
+    monkeypatch.setattr(ege, "extract_repo_events", mock_extract)
+
+    argv = [
+        "--repo_list_url", "https://github.com/orgs/testorg/repositories",
+        "--output_dir", str(org_dir),
+        "--coverage_file", str(cov_file),
+        "--resume",
+    ]
+    exit_code = ege.main(argv)
+    assert exit_code == 0
+
+
+def test_main_no_qualifying_repos_returns_zero(monkeypatch, tmp_path):
+    cov_file = tmp_path / "_coverage.csv"
+    cov_file.write_text("date,total_events\n2021-01-01,100\n", encoding="utf-8")
+    org_dir = tmp_path / "emptyorg"
+    org_dir.mkdir()
+
+    monkeypatch.setattr(
+        ege, "fetch_github_candidate_repos",
+        lambda *args, **kwargs: [{"full_name": "emptyorg/inactive", "stars": 1}],
+    )
+    monkeypatch.setattr(
+        ege, "filter_and_select_org_repos",
+        lambda *args, **kwargs: ([], [{"full_name": "emptyorg/inactive", "selected": False, "reason": "low_pr_activity"}]),
+    )
+
+    argv = [
+        "--repo_list_url", "https://github.com/orgs/emptyorg/repositories",
+        "--output_dir", str(org_dir),
+        "--coverage_file", str(cov_file),
+    ]
+    exit_code = ege.main(argv)
+    assert exit_code == 0
+    assert (org_dir / "emptyorg_selection_manifest.csv").exists()
+
+
+def test_prefetch_repo_stats_and_cache(tmp_path):
+    mock_tsv = (
+        "org/repo1\t1000\t250\t5\t1200\n"
+        "org/repo2\t500\t50\t2\t300\n"
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    cache_file = tmp_path / "cache.csv"
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    n_prefetched = ege.prefetch_repo_stats(client, ["org"], since, until, str(cache_file))
+    assert n_prefetched == 2
+    assert cache_file.exists()
+
+    loaded = ege.load_stats_cache(str(cache_file))
+    assert len(loaded) == 2
+    assert loaded["org/repo1"] == (1000, 250, 5, 1200)
+    assert loaded["org/repo2"] == (500, 50, 2, 300)
+

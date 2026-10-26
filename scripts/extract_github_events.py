@@ -110,7 +110,9 @@ EXPORT_COLUMN_SPECS: Tuple[Tuple[str, str], ...] = (
 
 EXPORT_COLUMNS: Tuple[str, ...] = tuple(col for col, _ in EXPORT_COLUMN_SPECS)
 
-_EXCEPTION_MARKER_RE = re.compile(r"(__exception__|Code:\s*\d+\.\s*DB::Exception)")
+_EXCEPTION_MARKER_RE = re.compile(
+    r"(__exception__|Code:\s*\d+\.\s*DB::Exception|[Qq]uota.*exceeded|QUOTA_EXCEEDED)"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -127,12 +129,16 @@ class ClickHouseError(RuntimeError):
         exception_code: Optional[str] = None,
         retryable: bool = False,
         too_large: bool = False,
+        quota_exceeded: bool = False,
+        retry_after_ts: Optional[datetime] = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.exception_code = exception_code
         self.retryable = retryable
         self.too_large = too_large
+        self.quota_exceeded = quota_exceeded
+        self.retry_after_ts = retry_after_ts
 
 
 # ---------------------------------------------------------------------------
@@ -239,9 +245,33 @@ def build_events_chunk_query(
 # ---------------------------------------------------------------------------
 # ClickHouse Client & Embedded Exception Detection
 # ---------------------------------------------------------------------------
-def _classify_ch_error(text: str, status_code: Optional[int], exc_code: Optional[str]) -> Tuple[bool, bool]:
-    """Return ``(retryable, too_large)`` flags for a ClickHouse failure."""
+_QUOTA_INTERVAL_RE = re.compile(
+    r"Interval will end at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", re.IGNORECASE
+)
+_QUOTA_TEXT_RE = re.compile(r"QUOTA_EXCEEDED|[Qq]uota.*exceeded", re.IGNORECASE)
+
+
+def _classify_ch_error(
+    text: str, status_code: Optional[int], exc_code: Optional[str]
+) -> Tuple[bool, bool, bool, Optional[datetime]]:
+    """Return ``(retryable, too_large, quota_exceeded, retry_after_ts)`` flags for a ClickHouse failure."""
     upper = text.upper()
+    quota_exceeded = (
+        exc_code == "201"
+        or "QUOTA_EXCEEDED" in upper
+        or bool(_QUOTA_TEXT_RE.search(text))
+    )
+    retry_after_ts: Optional[datetime] = None
+    if quota_exceeded:
+        match = _QUOTA_INTERVAL_RE.search(text)
+        if match:
+            dt_str = match.group(1)
+            try:
+                dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+                retry_after_ts = dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                pass
+
     too_large = (
         exc_code in {"396", "158", "159", "241"}
         or "TOO_MANY_ROWS" in upper
@@ -251,12 +281,15 @@ def _classify_ch_error(text: str, status_code: Optional[int], exc_code: Optional
         or "MEMORY_LIMIT_EXCEEDED" in upper
         or "LIMIT FOR RESULT EXCEEDED" in upper
     )
-    retryable = (
-        too_large
-        or status_code in {429, 500, 502, 503, 504}
-        or exc_code in {"159", "209", "210"}
-    )
-    return retryable, too_large
+    if quota_exceeded:
+        retryable = False
+    else:
+        retryable = (
+            too_large
+            or status_code in {429, 500, 502, 503, 504}
+            or exc_code in {"159", "209", "210"}
+        )
+    return retryable, too_large, quota_exceeded, retry_after_ts
 
 
 def inspect_text_for_ch_exception(text: str, headers: Optional[Dict[str, str]] = None) -> None:
@@ -264,13 +297,15 @@ def inspect_text_for_ch_exception(text: str, headers: Optional[Dict[str, str]] =
     hdrs = {k.lower(): v for k, v in (headers or {}).items()}
     exc_code = hdrs.get("x-clickhouse-exception-code")
     if exc_code:
-        retryable, too_large = _classify_ch_error(text, 200, exc_code)
+        retryable, too_large, quota_exceeded, retry_after_ts = _classify_ch_error(text, 200, exc_code)
         raise ClickHouseError(
             f"ClickHouse header reported exception code {exc_code}: {text[:300]}",
             status_code=200,
             exception_code=exc_code,
             retryable=retryable,
             too_large=too_large,
+            quota_exceeded=quota_exceeded,
+            retry_after_ts=retry_after_ts,
         )
 
     match = _EXCEPTION_MARKER_RE.search(text)
@@ -279,13 +314,15 @@ def inspect_text_for_ch_exception(text: str, headers: Optional[Dict[str, str]] =
         detected_code = code_match.group(1) if code_match else None
         snippet_start = max(0, match.start() - 40)
         snippet = text[snippet_start : match.start() + 300]
-        retryable, too_large = _classify_ch_error(snippet, 200, detected_code)
+        retryable, too_large, quota_exceeded, retry_after_ts = _classify_ch_error(snippet, 200, detected_code)
         raise ClickHouseError(
             f"ClickHouse embedded exception detected in response body: {snippet.strip()}",
             status_code=200,
             exception_code=detected_code,
             retryable=retryable,
             too_large=too_large,
+            quota_exceeded=quota_exceeded,
+            retry_after_ts=retry_after_ts,
         )
 
 
@@ -386,7 +423,7 @@ class ClickHouseClient:
             else:
                 if resp.status_code != 200:
                     exc_code = resp.headers.get("X-ClickHouse-Exception-Code")
-                    retryable, too_large = _classify_ch_error(
+                    retryable, too_large, quota_exceeded, retry_after_ts = _classify_ch_error(
                         resp.text, resp.status_code, exc_code
                     )
                     last_err = ClickHouseError(
@@ -395,8 +432,10 @@ class ClickHouseClient:
                         exception_code=exc_code,
                         retryable=retryable,
                         too_large=too_large,
+                        quota_exceeded=quota_exceeded,
+                        retry_after_ts=retry_after_ts,
                     )
-                    if too_large or not retryable:
+                    if quota_exceeded or too_large or not retryable:
                         raise last_err
                 else:
                     try:
@@ -404,7 +443,7 @@ class ClickHouseClient:
                         return resp.text
                     except ClickHouseError as ch_err:
                         last_err = ch_err
-                        if ch_err.too_large or not ch_err.retryable:
+                        if ch_err.quota_exceeded or ch_err.too_large or not ch_err.retryable:
                             raise ch_err
 
             if attempt < self.max_retries:
@@ -441,7 +480,7 @@ class ClickHouseClient:
                     if resp.status_code != 200:
                         body_preview = resp.text[:300]
                         exc_code = resp.headers.get("X-ClickHouse-Exception-Code")
-                        retryable, too_large = _classify_ch_error(
+                        retryable, too_large, quota_exceeded, retry_after_ts = _classify_ch_error(
                             body_preview, resp.status_code, exc_code
                         )
                         err = ClickHouseError(
@@ -450,8 +489,10 @@ class ClickHouseClient:
                             exception_code=exc_code,
                             retryable=retryable,
                             too_large=too_large,
+                            quota_exceeded=quota_exceeded,
+                            retry_after_ts=retry_after_ts,
                         )
-                        if too_large or not retryable:
+                        if quota_exceeded or too_large or not retryable:
                             raise err
                         last_err = err
                     else:
@@ -492,7 +533,7 @@ class ClickHouseClient:
                 )
             except ClickHouseError as ch_err:
                 last_err = ch_err
-                if ch_err.too_large or not ch_err.retryable:
+                if ch_err.quota_exceeded or ch_err.too_large or not ch_err.retryable:
                     if os.path.exists(tmp_path):
                         os.remove(tmp_path)
                     raise ch_err
@@ -988,6 +1029,34 @@ def extract_repo_events(
     if not resume:
         manifest.windows = {}
 
+    final_ext = "parquet" if fmt == "parquet" else "csv"
+    final_file = os.path.join(output_dir, f"{repo_clean}.{final_ext}")
+    pop_file = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
+
+    if resume and os.path.exists(final_file) and os.path.getsize(final_file) > 0:
+        if os.path.exists(pop_file) and os.path.getsize(pop_file) > 0:
+            if os.path.exists(manifest_path) and manifest.windows:
+                all_done = all(w.get("status") == "done" for w in manifest.windows.values())
+                no_failed = not any(w.get("status") == "failed" for w in manifest.windows.values())
+                if all_done and no_failed:
+                    if fmt == "parquet":
+                        written = 0
+                        try:
+                            written = len(pd.read_parquet(final_file, columns=[]))
+                        except Exception:
+                            written = os.path.getsize(final_file)
+                    else:
+                        written = _count_csv_data_rows(final_file)
+                    print(f"Repo {repo_fullname} is already completely extracted at {final_file}. Skipping.")
+                    return {
+                        "repo": repo_fullname,
+                        "planned_rows": written,
+                        "written_rows": written,
+                        "failed_windows": 0,
+                        "status": "success",
+                        "output_file": final_file,
+                    }
+
     initial_windows = plan_repo_windows(
         client, repo_fullname, since_dt, until_dt, max_chunk_rows, max_chunk_bytes, event_types
     )
@@ -1023,6 +1092,8 @@ def extract_repo_events(
             manifest.mark_done(win.window_id, chunk_file, rows)
             completed_chunk_files.append(chunk_file)
         except ClickHouseError as e:
+            if e.quota_exceeded:
+                raise e
             if e.too_large:
                 # Subdivide on the fly
                 try:
@@ -1037,8 +1108,6 @@ def extract_repo_events(
 
     # Assemble chunks if no failures
     written_rows = 0
-    final_ext = "parquet" if fmt == "parquet" else "csv"
-    final_file = os.path.join(output_dir, f"{repo_clean}.{final_ext}")
 
     if not failed_windows:
         if fmt == "parquet":
@@ -1047,11 +1116,15 @@ def extract_repo_events(
             written_rows = assemble_chunks_to_csv(completed_chunk_files, final_file)
 
     # Popularity daily
-    pop_file = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
-    try:
-        extract_repo_popularity_daily(client, repo_fullname, since_dt, until_dt, pop_file)
-    except Exception as e:
-        warnings.warn(f"Failed to extract popularity daily for {repo_fullname}: {e}", RuntimeWarning)
+    if not (resume and os.path.exists(pop_file) and os.path.getsize(pop_file) > 0):
+        try:
+            extract_repo_popularity_daily(client, repo_fullname, since_dt, until_dt, pop_file)
+        except Exception as e:
+            if isinstance(e, ClickHouseError) and e.quota_exceeded:
+                raise e
+            warnings.warn(f"Failed to extract popularity daily for {repo_fullname}: {e}", RuntimeWarning)
+    else:
+        print(f"Popularity daily already exists for {repo_fullname} at {pop_file}, skipping.")
 
     return {
         "repo": repo_fullname,
@@ -1118,20 +1191,41 @@ def fetch_github_candidate_repos(
     return candidates
 
 
-def filter_and_select_org_repos(
+def load_stats_cache(cache_path: str) -> Dict[str, Tuple[int, int, int, int]]:
+    """Load pre-aggregated repository stats from CSV or Parquet into a dict."""
+    if not os.path.exists(cache_path) or os.path.getsize(cache_path) == 0:
+        return {}
+    if cache_path.endswith(".parquet"):
+        df = pd.read_parquet(cache_path)
+    else:
+        df = pd.read_csv(cache_path)
+    if df.empty or "repo_name" not in df.columns:
+        return {}
+    stats: Dict[str, Tuple[int, int, int, int]] = {}
+    names = df["repo_name"].astype(str).str.strip()
+    tots = df["total_events"].fillna(0).astype(int) if "total_events" in df.columns else [0] * len(df)
+    pr24s = df["pr_24m"].fillna(0).astype(int) if "pr_24m" in df.columns else [0] * len(df)
+    act_yrs = df["active_years"].fillna(0).astype(int) if "active_years" in df.columns else [0] * len(df)
+    span_ds = df["span_days"].fillna(0).astype(int) if "span_days" in df.columns else [0] * len(df)
+    for name, tot, pr24, act_yr, span_d in zip(names, tots, pr24s, act_yrs, span_ds):
+        stats[name] = (int(tot), int(pr24), int(act_yr), int(span_d))
+    return stats
+
+
+def prefetch_repo_stats(
     client: ClickHouseClient,
-    candidates: List[Dict[str, Any]],
-    target_amount: int,
+    orgs: Sequence[str],
     since_dt: datetime,
     until_dt: datetime,
-    min_pr_events_last24m: int = 200,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Filter candidates using a single ClickHouse aggregation query."""
-    if not candidates:
-        return [], []
+    cache_path: str,
+) -> int:
+    """Batch-prefetch statistics for all repositories in *orgs* into local cache file."""
+    if not orgs:
+        return 0
 
-    repo_names = [c["full_name"] for c in candidates]
+    os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
     last24m_start = until_dt - timedelta(days=730)
+    org_list = [o.strip() for o in orgs if o.strip()]
 
     sql = (
         "SELECT\n"
@@ -1141,38 +1235,195 @@ def filter_and_select_org_repos(
         "    uniqExact(toYear(created_at)) AS active_years,\n"
         "    dateDiff('day', min(created_at), max(created_at)) AS span_days\n"
         "FROM github_events\n"
-        "WHERE repo_name IN {repos:Array(String)}\n"
+        "WHERE splitByChar('/', repo_name)[1] IN {orgs:Array(String)}\n"
         "  AND created_at >= {since:DateTime}\n"
         "  AND created_at < {until:DateTime}\n"
+        "  AND repo_name != ''\n"
         "GROUP BY repo_name\n"
         "FORMAT TSV"
     )
     params = {
-        "repos": format_ch_array_param(repo_names),
+        "orgs": format_ch_array_param(org_list),
         "since": format_ch_datetime(since_dt),
         "until": format_ch_datetime(until_dt),
         "since_24m": format_ch_datetime(last24m_start),
     }
-    raw = client.query_text(sql, params)
+
+    rows: List[Dict[str, Any]] = []
+    need_yearly_fallback = False
+
+    try:
+        raw = client.query_text(sql, params)
+        for line in raw.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 5:
+                rows.append({
+                    "repo_name": parts[0].strip(),
+                    "total_events": int(parts[1].strip()),
+                    "pr_24m": int(parts[2].strip()),
+                    "active_years": int(parts[3].strip()),
+                    "span_days": int(parts[4].strip()),
+                })
+    except ClickHouseError as e:
+        if e.quota_exceeded:
+            raise e
+        if e.too_large:
+            warnings.warn(
+                f"Single prefetch query hit limit ({e}); falling back to yearly chunked queries.",
+                RuntimeWarning,
+            )
+            need_yearly_fallback = True
+        else:
+            raise e
+
+    if need_yearly_fallback:
+        chunk_records: List[Dict[str, Any]] = []
+        curr_start = since_dt
+        while curr_start < until_dt:
+            curr_end = min(curr_start + timedelta(days=365), until_dt)
+            sql_chunk = (
+                "SELECT\n"
+                "    repo_name,\n"
+                "    count() AS chunk_events,\n"
+                "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS chunk_pr_24m,\n"
+                "    min(created_at) AS chunk_min_ts,\n"
+                "    max(created_at) AS chunk_max_ts,\n"
+                "    groupArray(DISTINCT toYear(created_at)) AS chunk_years\n"
+                "FROM github_events\n"
+                "WHERE splitByChar('/', repo_name)[1] IN {orgs:Array(String)}\n"
+                "  AND created_at >= {since:DateTime}\n"
+                "  AND created_at < {until:DateTime}\n"
+                "  AND repo_name != ''\n"
+                "GROUP BY repo_name\n"
+                "FORMAT TSV"
+            )
+            params_chunk = {
+                "orgs": format_ch_array_param(org_list),
+                "since": format_ch_datetime(curr_start),
+                "until": format_ch_datetime(curr_end),
+                "since_24m": format_ch_datetime(last24m_start),
+            }
+            raw_chunk = client.query_text(sql_chunk, params_chunk)
+            for line in raw_chunk.strip().split("\n"):
+                if not line.strip():
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 6:
+                    yrs_raw = parts[5].strip("[] \t\r\n")
+                    yrs = [int(y.strip()) for y in yrs_raw.split(",") if y.strip().isdigit()]
+                    chunk_records.append({
+                        "repo_name": parts[0].strip(),
+                        "chunk_events": int(parts[1].strip()),
+                        "chunk_pr_24m": int(parts[2].strip()),
+                        "min_ts": parts[3].strip(),
+                        "max_ts": parts[4].strip(),
+                        "years": yrs,
+                    })
+            curr_start = curr_end
+
+        if chunk_records:
+            df_chunks = pd.DataFrame(chunk_records)
+            for name, group in df_chunks.groupby("repo_name"):
+                tot = group["chunk_events"].sum()
+                pr24 = group["chunk_pr_24m"].sum()
+                all_years = set()
+                for y_list in group["years"]:
+                    all_years.update(y_list)
+                min_ts_str = str(group["min_ts"].min())
+                max_ts_str = str(group["max_ts"].max())
+                try:
+                    dt_min = parse_dt(min_ts_str)
+                    dt_max = parse_dt(max_ts_str)
+                    span_d = (dt_max - dt_min).days if (dt_min and dt_max) else 0
+                except Exception:
+                    span_d = 0
+                rows.append({
+                    "repo_name": name,
+                    "total_events": int(tot),
+                    "pr_24m": int(pr24),
+                    "active_years": len(all_years),
+                    "span_days": int(span_d),
+                })
+
+    df = pd.DataFrame(
+        rows,
+        columns=["repo_name", "total_events", "pr_24m", "active_years", "span_days"],
+    )
+    tmp_path = f"{cache_path}.tmp"
+    if cache_path.endswith(".parquet"):
+        df.to_parquet(tmp_path, engine="fastparquet", index=False)
+    else:
+        df.to_csv(tmp_path, index=False)
+    os.replace(tmp_path, cache_path)
+    return len(df)
+
+
+def filter_and_select_org_repos(
+    client: Optional[ClickHouseClient],
+    candidates: List[Dict[str, Any]],
+    target_amount: int,
+    since_dt: datetime,
+    until_dt: datetime,
+    min_pr_events_last24m: int = 200,
+    stats_cache: Optional[Dict[str, Tuple[int, int, int, int]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Filter candidates using precomputed stats cache or a single ClickHouse aggregation query."""
+    if not candidates:
+        return [], []
+
     ch_stats = {}
-    for line in raw.strip().split("\n"):
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 5:
-            ch_stats[parts[0].strip()] = (
-                int(parts[1].strip()),
-                int(parts[2].strip()),
-                int(parts[3].strip()),
-                int(parts[4].strip()),
-            )
-        elif len(parts) >= 3:
-            ch_stats[parts[0].strip()] = (
-                int(parts[1].strip()),
-                int(parts[2].strip()),
-                0,
-                0,
-            )
+    if stats_cache is not None:
+        for c in candidates:
+            name = c["full_name"]
+            if name in stats_cache:
+                ch_stats[name] = stats_cache[name]
+    else:
+        if client is None:
+            raise ValueError("ClickHouseClient must be provided when stats_cache is None")
+        repo_names = [c["full_name"] for c in candidates]
+        last24m_start = until_dt - timedelta(days=730)
+
+        sql = (
+            "SELECT\n"
+            "    repo_name,\n"
+            "    count() AS total_events,\n"
+            "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS pr_24m,\n"
+            "    uniqExact(toYear(created_at)) AS active_years,\n"
+            "    dateDiff('day', min(created_at), max(created_at)) AS span_days\n"
+            "FROM github_events\n"
+            "WHERE repo_name IN {repos:Array(String)}\n"
+            "  AND created_at >= {since:DateTime}\n"
+            "  AND created_at < {until:DateTime}\n"
+            "GROUP BY repo_name\n"
+            "FORMAT TSV"
+        )
+        params = {
+            "repos": format_ch_array_param(repo_names),
+            "since": format_ch_datetime(since_dt),
+            "until": format_ch_datetime(until_dt),
+            "since_24m": format_ch_datetime(last24m_start),
+        }
+        raw = client.query_text(sql, params)
+        for line in raw.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 5:
+                ch_stats[parts[0].strip()] = (
+                    int(parts[1].strip()),
+                    int(parts[2].strip()),
+                    int(parts[3].strip()),
+                    int(parts[4].strip()),
+                )
+            elif len(parts) >= 3:
+                ch_stats[parts[0].strip()] = (
+                    int(parts[1].strip()),
+                    int(parts[2].strip()),
+                    0,
+                    0,
+                )
 
     effective_until_year = (until_dt - timedelta(seconds=1)).year
     expected_years = max(1, len(set(range(since_dt.year, effective_until_year + 1))))
@@ -1338,6 +1589,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         help="GitHub URL for org or user repositories, e.g. 'https://github.com/orgs/microsoft/repositories'",
     )
+    group.add_argument(
+        "--prefetch_orgs_json",
+        type=str,
+        help="JSON file containing top orgs to prefetch candidate repo statistics and global daily coverage",
+    )
 
     parser.add_argument(
         "--repo_amount",
@@ -1360,8 +1616,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--output_dir",
         type=str,
-        required=True,
-        help="Target output directory for extracted datasets, logs, and manifests",
+        default=None,
+        help="Target output directory for extracted datasets, logs, and manifests (required for --repo or --repo_list_url)",
     )
     parser.add_argument(
         "--format",
@@ -1381,8 +1637,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=True,
         help="Enable/disable resume from previous chunk progress (default: --resume)",
     )
+    parser.add_argument(
+        "--stats_cache_file",
+        type=str,
+        default=None,
+        help="Path to precomputed repository candidate statistics cache (Parquet or CSV)",
+    )
+    parser.add_argument(
+        "--coverage_file",
+        type=str,
+        default=None,
+        help="Path to shared daily archive coverage file",
+    )
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.prefetch_orgs_json and not args.output_dir:
+        parser.error("--output_dir is required when --repo or --repo_list_url is specified")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1398,73 +1669,179 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     client = ClickHouseClient()
-    os.makedirs(args.output_dir, exist_ok=True)
 
-    # 1. Generate or check global archive coverage daily if in base directory
-    coverage_file = os.path.join(args.output_dir, "_archive_coverage_daily.csv")
-    if not os.path.exists(coverage_file):
-        print(f"Generating global archive coverage file at {coverage_file}...")
-        try:
-            generate_archive_coverage_daily(client, since_dt, until_dt, coverage_file)
-        except Exception as e:
-            warnings.warn(f"Failed to generate global archive coverage: {e}", RuntimeWarning)
+    try:
+        if args.prefetch_orgs_json:
+            if not os.path.exists(args.prefetch_orgs_json):
+                print(f"Error: Prefetch orgs file not found: {args.prefetch_orgs_json}", file=sys.stderr)
+                return 1
+            with open(args.prefetch_orgs_json, "r", encoding="utf-8") as f:
+                org_data = json.load(f)
+            orgs = []
+            if isinstance(org_data, list):
+                for item in org_data:
+                    if isinstance(item, dict) and "org_name" in item:
+                        orgs.append(item["org_name"])
+                    elif isinstance(item, str):
+                        orgs.append(item)
+            if not orgs:
+                print(f"Error: No organizations found in {args.prefetch_orgs_json}", file=sys.stderr)
+                return 1
 
-    repos_to_extract: List[str] = []
+            stats_cache_path = args.stats_cache_file or os.path.join(
+                args.output_dir or "data/raw/github_events", "_cache", "repo_candidates_stats.csv"
+            )
+            coverage_path = args.coverage_file or os.path.join(
+                args.output_dir or "data/raw/github_events", "_archive_coverage_daily.csv"
+            )
 
-    if args.repo:
-        repos_to_extract.append(args.repo)
-    else:
-        # Org/User list discovery
-        kind, login = parse_org_or_user_from_url(args.repo_list_url)
-        print(f"Fetching candidate repositories for {kind}:{login} from GitHub...")
-        candidates = fetch_github_candidate_repos(kind, login, max_candidates=max(50, args.repo_amount * 3))
+            # 1. Global daily coverage if needed
+            if not (os.path.exists(coverage_path) and os.path.getsize(coverage_path) > 0):
+                print(f"Generating global archive coverage file at {coverage_path}...")
+                try:
+                    generate_archive_coverage_daily(client, since_dt, until_dt, coverage_path)
+                except Exception as e:
+                    if isinstance(e, ClickHouseError) and e.quota_exceeded:
+                        raise e
+                    warnings.warn(f"Failed to generate global archive coverage: {e}", RuntimeWarning)
+            else:
+                print(f"Archive coverage daily already exists at {coverage_path}, skipping generation.")
 
-        print(f"Filtering {len(candidates)} candidates via ClickHouse activity thresholds (last 24m PR >= 200)...")
-        selected, manifest_rows = filter_and_select_org_repos(
-            client, candidates, target_amount=args.repo_amount, since_dt=since_dt, until_dt=until_dt
-        )
-        manifest_path = os.path.join(args.output_dir, f"{login}_selection_manifest.csv")
-        save_selection_manifest(manifest_rows, manifest_path)
-        print(f"Saved selection manifest to {manifest_path} (selected {len(selected)} repos).")
+            # 2. Prefetch stats
+            print(f"Prefetching repo statistics for {len(orgs)} organizations into {stats_cache_path}...")
+            n_repos = prefetch_repo_stats(client, orgs, since_dt, until_dt, stats_cache_path)
+            print(f"Prefetched statistics for {n_repos} repositories to {stats_cache_path}.")
+            return 0
 
-        repos_to_extract = [s["full_name"] for s in selected]
+        assert args.output_dir is not None
+        os.makedirs(args.output_dir, exist_ok=True)
 
-    if not repos_to_extract:
-        print("No repositories selected for extraction.", file=sys.stderr)
-        return 1
+        # 1. Daily coverage resolution
+        coverage_file = args.coverage_file
+        if not coverage_file:
+            parent_candidate = os.path.join(args.output_dir, "..", "_archive_coverage_daily.csv")
+            if os.path.exists(parent_candidate) and os.path.getsize(parent_candidate) > 0:
+                coverage_file = parent_candidate
+            else:
+                coverage_file = os.path.join(args.output_dir, "_archive_coverage_daily.csv")
 
-    print(f"\nStarting extraction for {len(repos_to_extract)} repositories...")
-    results = []
-    has_failure = False
-
-    for idx, repo_fullname in enumerate(repos_to_extract, 1):
-        print(f"\n[{idx}/{len(repos_to_extract)}] Processing {repo_fullname}...")
-        res = extract_repo_events(
-            client,
-            repo_fullname,
-            since_dt,
-            until_dt,
-            args.output_dir,
-            max_chunk_rows=args.chunk_rows,
-            resume=args.resume,
-            fmt=args.format,
-        )
-        results.append(res)
-        if res["status"] != "success":
-            has_failure = True
-            print(f"Extraction failed for {repo_fullname}: {res}")
+        if not (os.path.exists(coverage_file) and os.path.getsize(coverage_file) > 0):
+            print(f"Generating archive coverage file at {coverage_file}...")
+            try:
+                generate_archive_coverage_daily(client, since_dt, until_dt, coverage_file)
+            except Exception as e:
+                if isinstance(e, ClickHouseError) and e.quota_exceeded:
+                    raise e
+                warnings.warn(f"Failed to generate archive coverage: {e}", RuntimeWarning)
         else:
-            print(f"Completed {repo_fullname}: {res['written_rows']} rows written to {res['output_file']}")
+            print(f"Archive coverage file already exists at {coverage_file}, skipping generation.")
 
-    # Print summary table
-    print("\n" + "=" * 78)
-    print(f"{'Repository':<35} | {'Planned':<10} | {'Written':<10} | {'Failed Chunks':<13} | {'Status':<8}")
-    print("-" * 78)
-    for r in results:
-        print(f"{r['repo']:<35} | {r['planned_rows']:<10} | {r['written_rows']:<10} | {r['failed_windows']:<13} | {r['status']:<8}")
-    print("=" * 78)
+        repos_to_extract: List[str] = []
 
-    return 1 if has_failure else 0
+        if args.repo:
+            repos_to_extract.append(args.repo)
+        else:
+            # Org/User list discovery
+            kind, login = parse_org_or_user_from_url(args.repo_list_url)
+            manifest_path = os.path.join(args.output_dir, f"{login}_selection_manifest.csv")
+            reused_manifest = False
+
+            if args.resume and os.path.exists(manifest_path) and os.path.getsize(manifest_path) > 0:
+                try:
+                    manifest_df = pd.read_csv(manifest_path, dtype=str, keep_default_na=False)
+                    if "selected" in manifest_df.columns and "full_name" in manifest_df.columns:
+                        selected_rows = manifest_df[
+                            manifest_df["selected"].str.strip().str.lower().isin(["true", "1"])
+                        ]
+                        repos_to_extract = selected_rows["full_name"].tolist()
+                        print(
+                            f"Resuming from existing selection manifest at {manifest_path} "
+                            f"(loaded {len(repos_to_extract)} selected repos)."
+                        )
+                        reused_manifest = True
+                except Exception as e:
+                    warnings.warn(f"Failed to read selection manifest {manifest_path}: {e}", RuntimeWarning)
+
+            if not reused_manifest:
+                stats_cache = None
+                if args.stats_cache_file and os.path.exists(args.stats_cache_file):
+                    print(f"Loading repo statistics cache from {args.stats_cache_file}...")
+                    stats_cache = load_stats_cache(args.stats_cache_file)
+
+                print(f"Fetching candidate repositories for {kind}:{login} from GitHub...")
+                candidates = fetch_github_candidate_repos(
+                    kind, login, max_candidates=max(50, args.repo_amount * 3)
+                )
+
+                print(f"Filtering {len(candidates)} candidates via activity thresholds (last 24m PR >= 200)...")
+                selected, manifest_rows = filter_and_select_org_repos(
+                    client,
+                    candidates,
+                    target_amount=args.repo_amount,
+                    since_dt=since_dt,
+                    until_dt=until_dt,
+                    stats_cache=stats_cache,
+                )
+                save_selection_manifest(manifest_rows, manifest_path)
+                print(f"Saved selection manifest to {manifest_path} (selected {len(selected)} repos).")
+
+                repos_to_extract = [s["full_name"] for s in selected]
+
+        if not repos_to_extract:
+            target_name = login if 'login' in locals() else args.repo
+            print(f"No repositories selected for extraction for {target_name}.", file=sys.stdout)
+            return 0
+
+        print(f"\nStarting extraction for {len(repos_to_extract)} repositories...")
+        results = []
+        has_failure = False
+
+        for idx, repo_fullname in enumerate(repos_to_extract, 1):
+            print(f"\n[{idx}/{len(repos_to_extract)}] Processing {repo_fullname}...")
+            res = extract_repo_events(
+                client,
+                repo_fullname,
+                since_dt,
+                until_dt,
+                args.output_dir,
+                max_chunk_rows=args.chunk_rows,
+                resume=args.resume,
+                fmt=args.format,
+            )
+            results.append(res)
+            if res["status"] != "success":
+                has_failure = True
+                print(f"Extraction failed for {repo_fullname}: {res}")
+            else:
+                print(f"Completed {repo_fullname}: {res['written_rows']} rows written to {res['output_file']}")
+
+        # Print summary table
+        print("\n" + "=" * 78)
+        print(f"{'Repository':<35} | {'Planned':<10} | {'Written':<10} | {'Failed Chunks':<13} | {'Status':<8}")
+        print("-" * 78)
+        for r in results:
+            print(f"{r['repo']:<35} | {r['planned_rows']:<10} | {r['written_rows']:<10} | {r['failed_windows']:<13} | {r['status']:<8}")
+        print("=" * 78)
+
+        return 1 if has_failure else 0
+
+    except ClickHouseError as e:
+        if e.quota_exceeded:
+            now_utc = datetime.now(timezone.utc)
+            if e.retry_after_ts is not None:
+                delta = (e.retry_after_ts - now_utc).total_seconds()
+                wait_sec = max(10, int(delta) + 15)
+                reset_at_str = e.retry_after_ts.isoformat()
+            else:
+                wait_sec = 3660
+                reset_at_str = (now_utc + timedelta(seconds=3660)).isoformat()
+            print(
+                f"[QUOTA_EXCEEDED] wait_seconds={wait_sec} reset_at={reset_at_str}",
+                file=sys.stderr,
+            )
+            return 42
+        print(f"ClickHouseError: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
