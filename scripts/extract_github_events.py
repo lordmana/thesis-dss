@@ -1137,7 +1137,9 @@ def filter_and_select_org_repos(
         "SELECT\n"
         "    repo_name,\n"
         "    count() AS total_events,\n"
-        "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS pr_24m\n"
+        "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS pr_24m,\n"
+        "    uniqExact(toYear(created_at)) AS active_years,\n"
+        "    dateDiff('day', min(created_at), max(created_at)) AS span_days\n"
         "FROM github_events\n"
         "WHERE repo_name IN {repos:Array(String)}\n"
         "  AND created_at >= {since:DateTime}\n"
@@ -1157,28 +1159,74 @@ def filter_and_select_org_repos(
         if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) >= 3:
-            ch_stats[parts[0].strip()] = (int(parts[1].strip()), int(parts[2].strip()))
+        if len(parts) >= 5:
+            ch_stats[parts[0].strip()] = (
+                int(parts[1].strip()),
+                int(parts[2].strip()),
+                int(parts[3].strip()),
+                int(parts[4].strip()),
+            )
+        elif len(parts) >= 3:
+            ch_stats[parts[0].strip()] = (
+                int(parts[1].strip()),
+                int(parts[2].strip()),
+                0,
+                0,
+            )
 
-    manifest_rows = []
-    selected = []
+    effective_until_year = (until_dt - timedelta(seconds=1)).year
+    expected_years = max(1, len(set(range(since_dt.year, effective_until_year + 1))))
+
+    active_candidates: List[Dict[str, Any]] = []
+    inactive_candidates: List[Dict[str, Any]] = []
 
     for c in candidates:
         name = c["full_name"]
-        tot, pr24 = ch_stats.get(name, (0, 0))
+        tot, pr24, active_years, span_days = ch_stats.get(name, (0, 0, 0, 0))
         is_active = pr24 >= min_pr_events_last24m
-        will_select = is_active and (len(selected) < target_amount)
 
-        reason = "selected" if will_select else ("low_pr_activity" if not is_active else "target_amount_reached")
         row = dict(c)
         row["ch_events_in_window"] = tot
         row["ch_pr_events_last24m"] = pr24
-        row["selected"] = will_select
-        row["reason"] = reason
+        row["ch_active_years"] = active_years
+        row["ch_span_days"] = span_days
+        row["ch_full_span"] = bool(active_years >= expected_years)
 
-        manifest_rows.append(row)
-        if will_select:
+        if is_active:
+            active_candidates.append(row)
+        else:
+            inactive_candidates.append(row)
+
+    # Sort active candidates by:
+    # (ch_full_span, ch_active_years, ch_span_days, ch_events_in_window, stars) descending
+    active_candidates.sort(
+        key=lambda r: (
+            1 if r["ch_full_span"] else 0,
+            r["ch_active_years"],
+            r["ch_span_days"],
+            r["ch_events_in_window"],
+            int(r.get("stars") or 0),
+        ),
+        reverse=True,
+    )
+
+    manifest_rows: List[Dict[str, Any]] = []
+    selected: List[Dict[str, Any]] = []
+
+    for idx, row in enumerate(active_candidates):
+        if idx < target_amount:
+            row["selected"] = True
+            row["reason"] = "selected"
             selected.append(row)
+        else:
+            row["selected"] = False
+            row["reason"] = "target_amount_reached"
+        manifest_rows.append(row)
+
+    for row in inactive_candidates:
+        row["selected"] = False
+        row["reason"] = "low_pr_activity"
+        manifest_rows.append(row)
 
     return selected, manifest_rows
 
@@ -1197,6 +1245,9 @@ def save_selection_manifest(manifest_rows: List[Dict[str, Any]], output_path: st
         "topics",
         "ch_events_in_window",
         "ch_pr_events_last24m",
+        "ch_active_years",
+        "ch_span_days",
+        "ch_full_span",
         "selected",
         "reason",
     ]
@@ -1315,8 +1366,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--format",
         choices=["csv", "parquet"],
-        default="parquet",
-        help="Output dataset file format (default: parquet)",
+        default="csv",
+        help="Output dataset file format (default: csv)",
     )
     parser.add_argument(
         "--chunk_rows",

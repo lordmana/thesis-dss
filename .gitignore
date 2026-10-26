@@ -33,3 +33,4 @@ reports/figures/*
 # Fetched organization names
 scripts/*.csv
 scripts/*.json
+scripts/key

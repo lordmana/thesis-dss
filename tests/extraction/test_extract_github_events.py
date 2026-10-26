@@ -334,9 +334,76 @@ def test_filter_and_select_org_repos_activity_threshold():
     assert selected[1]["full_name"] == "org/next_active_repo"
 
     assert len(manifest) == 3
-    assert manifest[1]["full_name"] == "org/doc_repo"
+    assert manifest[2]["full_name"] == "org/doc_repo"
+    assert manifest[2]["selected"] is False
+    assert manifest[2]["reason"] == "low_pr_activity"
+
+
+def test_filter_and_select_org_repos_prioritizes_full_span_coverage(tmp_path):
+    # Two active repos (pr_24m >= 200).
+    # repo_star_heavy: high stars (50000), but only 2 active years (2024, 2025), span_days=400.
+    # repo_long_span: fewer stars (1000), but full span (6 active years 2020-2025), span_days=1800.
+    candidates = [
+        {"full_name": "org/repo_star_heavy", "stars": 50000},
+        {"full_name": "org/repo_long_span", "stars": 1000},
+    ]
+    mock_tsv = (
+        "org/repo_star_heavy\t30000\t500\t2\t400\n"
+        "org/repo_long_span\t20000\t250\t6\t1800\n"
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+    selected, manifest = ege.filter_and_select_org_repos(
+        client,
+        candidates,
+        target_amount=1,
+        since_dt=since,
+        until_dt=until,
+        min_pr_events_last24m=200,
+    )
+
+    # 1. Full span repo ranked and selected ahead of higher stars repo
+    assert len(selected) == 1
+    assert selected[0]["full_name"] == "org/repo_long_span"
+    assert selected[0]["selected"] is True
+    assert selected[0]["reason"] == "selected"
+
+    # 2. Manifest order: selected repos first, then target_amount_reached
+    assert len(manifest) == 2
+    assert manifest[0]["full_name"] == "org/repo_long_span"
+    assert manifest[0]["ch_active_years"] == 6
+    assert manifest[0]["ch_span_days"] == 1800
+    assert manifest[0]["ch_full_span"] is True
+
+    assert manifest[1]["full_name"] == "org/repo_star_heavy"
     assert manifest[1]["selected"] is False
-    assert manifest[1]["reason"] == "low_pr_activity"
+    assert manifest[1]["reason"] == "target_amount_reached"
+    assert manifest[1]["ch_active_years"] == 2
+    assert manifest[1]["ch_span_days"] == 400
+    assert manifest[1]["ch_full_span"] is False
+
+    # 3. Verify save_selection_manifest writes ch_active_years, ch_span_days, ch_full_span
+    manifest_csv = str(tmp_path / "manifest.csv")
+    ege.save_selection_manifest(manifest, manifest_csv)
+    import csv
+    with open(manifest_csv, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        assert fieldnames is not None
+        assert "ch_active_years" in fieldnames
+        assert "ch_span_days" in fieldnames
+        assert "ch_full_span" in fieldnames
+        pr_idx = fieldnames.index("ch_pr_events_last24m")
+        assert fieldnames[pr_idx + 1 : pr_idx + 4] == ["ch_active_years", "ch_span_days", "ch_full_span"]
+        rows = list(reader)
+        assert len(rows) == 2
+        assert rows[0]["full_name"] == "org/repo_long_span"
+        assert rows[0]["ch_full_span"] == "True"
+        assert rows[1]["full_name"] == "org/repo_star_heavy"
+        assert rows[1]["ch_full_span"] == "False"
 
 
 def test_generate_archive_coverage_daily(tmp_path):
