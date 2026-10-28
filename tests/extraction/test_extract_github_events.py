@@ -808,3 +808,250 @@ def test_prefetch_repo_stats_and_cache(tmp_path):
     assert loaded["org/repo1"] == (1000, 250, 5, 1200)
     assert loaded["org/repo2"] == (500, 50, 2, 300)
 
+
+def test_build_multi_repo_queries():
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+    repos = ["org/repo-a", "org/repo-b"]
+
+    sql_events, params_events = ege.build_multi_repo_events_query(repos, since, until)
+    assert "repo_name IN {repos:Array(String)}" in sql_events
+    assert "ORDER BY repo_name ASC, created_at ASC, event_type ASC, comment_id ASC" in sql_events
+    assert params_events["repos"] == "['org/repo-a','org/repo-b']"
+    assert "types" in params_events
+
+    sql_pop, params_pop = ege.build_multi_repo_popularity_query(repos, since, until)
+    assert "repo_name IN {repos:Array(String)}" in sql_pop
+    assert "event_type IN {types:Array(String)}" in sql_pop
+    assert "ORDER BY repo_name ASC, date ASC, event_type ASC" in sql_pop
+    assert params_pop["repos"] == "['org/repo-a','org/repo-b']"
+
+    # Validation errors
+    with pytest.raises(ValueError, match="empty"):
+        ege.build_multi_repo_events_query([], since, until)
+    with pytest.raises(ValueError, match="Invalid repository name"):
+        ege.build_multi_repo_events_query(["invalid_name"], since, until)
+    with pytest.raises(ValueError, match="strictly before"):
+        ege.build_multi_repo_events_query(repos, until, since)
+
+
+def test_plan_multi_repo_batches():
+    repos = ["org/r1", "org/r2", "org/r3", "org/r_big", "org/r_unknown"]
+    total_events = {
+        "org/r1": 100_000,
+        "org/r2": 80_000,
+        "org/r3": 50_000,
+        "org/r_big": 300_000,
+    }
+    batched, large = ege.plan_multi_repo_batches(repos, total_events, max_chunk_rows=200_000)
+
+    # org/r1 (100k) + org/r2 (80k) = 180k <= 200k -> Batch 1
+    # org/r3 (50k) -> Batch 2
+    assert batched == [["org/r1", "org/r2"], ["org/r3"]]
+    # org/r_big (> 200k) and org/r_unknown (not in cache) -> large repos
+    assert large == ["org/r_big", "org/r_unknown"]
+
+
+def test_stream_multi_repo_events_multiline_and_zero_rows(tmp_path):
+    output_dir = tmp_path / "stream_test"
+    output_dir.mkdir()
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    header = ",".join(f'"{c}"' for c in ege.EXPORT_COLUMNS)
+
+    row1_cells = [f"cell_{i}" for i in range(len(ege.EXPORT_COLUMNS))]
+    row1_cells[0] = "org/r1"
+    row1_cells[3] = "2021-05-01 12:00:00"
+    row1_cells[33] = 'line1\n"line2 with quotes"\nline3'
+    row1_line = ",".join('"' + c.replace('"', '""') + '"' for c in row1_cells)
+
+    row2_cells = [f"cell_{i}" for i in range(len(ege.EXPORT_COLUMNS))]
+    row2_cells[0] = "org/r2"
+    row2_cells[3] = "2021-06-01 12:00:00"
+    row2_line = ",".join('"' + c.replace('"', '""') + '"' for c in row2_cells)
+
+    mock_csv_response = f"{header}\n{row1_line}\n{row2_line}\n"
+
+    encoded = mock_csv_response.encode("utf-8")
+    chunks = [encoded[:30], encoded[30:100], encoded[100:250], encoded[250:]]
+
+    session = FakeSession([FakeResponse(chunks=chunks)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    batch_repos = ["org/r1", "org/r2", "org/r3"]
+    results = ege.stream_multi_repo_events(client, batch_repos, since, until, str(output_dir), fmt="csv")
+
+    assert len(results) == 3
+    res_dict = {r["repo"]: r for r in results}
+
+    assert res_dict["org/r1"]["written_rows"] == 1
+    assert res_dict["org/r2"]["written_rows"] == 1
+    assert res_dict["org/r3"]["written_rows"] == 0
+
+    r1_csv = output_dir / "org_r1.csv"
+    assert r1_csv.exists()
+    assert ege._count_csv_data_rows(str(r1_csv)) == 1
+
+    import csv
+    with open(r1_csv, "r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        hdr = next(reader)
+        data_row = next(reader)
+        assert data_row[0] == "org/r1"
+        assert data_row[33] == 'line1\n"line2 with quotes"\nline3'
+
+    r3_csv = output_dir / "org_r3.csv"
+    assert r3_csv.exists()
+    assert ege._count_csv_data_rows(str(r3_csv)) == 0
+
+    r3_work = output_dir / "._chunks_org_r3"
+    r3_manifest = ege.RepoExtractionManifest(
+        str(r3_work / "_manifest.json"),
+        ege.compute_query_signature("org/r3", since, until, ege.EVENT_TYPE_WHITELIST, ege.EXPORT_COLUMNS),
+    )
+    win_id = ege.TimeWindow(since, until).window_id
+    assert r3_manifest.is_done(win_id)
+
+
+def test_stream_multi_repo_cleanup_on_quota_error(tmp_path):
+    output_dir = tmp_path / "quota_test"
+    output_dir.mkdir()
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    err_chunk = (
+        b'"header"\n"org/r1","data"\nCode: 201. DB::Exception: Quota for user \'play\' exceeded! '
+        b'Interval will end at 2026-10-26 23:45:00\n'
+    )
+    session = FakeSession([FakeResponse(chunks=[err_chunk])])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    batch_repos = ["org/r1", "org/r2"]
+    with pytest.raises(ege.ClickHouseError) as exc_info:
+        ege.stream_multi_repo_events(client, batch_repos, since, until, str(output_dir))
+
+    assert exc_info.value.quota_exceeded is True
+
+    part_files = list(output_dir.glob("**/*.part"))
+    assert len(part_files) == 0
+
+    for r in batch_repos:
+        clean = r.replace("/", "_")
+        m_file = output_dir / f"._chunks_{clean}" / "_manifest.json"
+        if m_file.exists():
+            import json
+            data = json.loads(m_file.read_text(encoding="utf-8"))
+            assert len(data.get("windows", {})) == 0
+
+
+def test_extract_multi_repo_popularity_daily(tmp_path):
+    output_dir = tmp_path / "pop_test"
+    output_dir.mkdir()
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    mock_tsv = (
+        '"repo_name","event_type","date","event_count"\n'
+        '"org/p1","WatchEvent","2021-01-01",5\n'
+        '"org/p1","ForkEvent","2021-01-02",2\n'
+        '"org/p2","WatchEvent","2021-02-01",10\n'
+    )
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    repos = ["org/p1", "org/p2", "org/p3"]
+    counts = ege.extract_multi_repo_popularity_daily(client, repos, since, until, str(output_dir))
+
+    assert counts["org/p1"] == 2
+    assert counts["org/p2"] == 1
+    assert counts["org/p3"] == 0
+
+    assert (output_dir / "org_p1_popularity_daily.csv").exists()
+    assert (output_dir / "org_p2_popularity_daily.csv").exists()
+    assert (output_dir / "org_p3_popularity_daily.csv").exists()
+
+    assert ege._count_csv_data_rows(str(output_dir / "org_p1_popularity_daily.csv")) == 2
+    assert ege._count_csv_data_rows(str(output_dir / "org_p2_popularity_daily.csv")) == 1
+    assert ege._count_csv_data_rows(str(output_dir / "org_p3_popularity_daily.csv")) == 0
+
+
+def test_quota_text_inside_issue_body_does_not_trigger_false_positive(tmp_path):
+    """Ensure GitHub issue bodies mentioning 'quota exceeded' or 'QUOTA_EXCEEDED_ERR' do not trigger ClickHouseError."""
+    output_dir = tmp_path / "false_positive_test"
+    output_dir.mkdir()
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    header = ",".join(f'"{c}"' for c in ege.EXPORT_COLUMNS)
+    row_cells = [f"val_{i}" for i in range(len(ege.EXPORT_COLUMNS))]
+    row_cells[0] = "microsoft/vscode"
+    row_cells[3] = "2022-03-03 18:19:45"
+    row_cells[32] = "Cache API's cache.put() crashing in pwa-msedge"
+    row_cells[33] = (
+        "DOMException: Quota exceeded (QUOTA_EXCEEDED_ERR)\n"
+        "You have exceeded your quota and cannot store more data."
+    )
+    row_line = ",".join('"' + c.replace('"', '""') + '"' for c in row_cells)
+    mock_csv = f"{header}\n{row_line}\n"
+
+    session = FakeSession([FakeResponse(chunks=[mock_csv.encode("utf-8")])])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    results = ege.stream_multi_repo_events(
+        client, ["microsoft/vscode"], since, until, str(output_dir), fmt="csv"
+    )
+    assert len(results) == 1
+    assert results[0]["written_rows"] == 1
+    assert ege._count_csv_data_rows(results[0]["output_file"]) == 1
+
+
+def test_multi_window_large_repos_batching(tmp_path):
+    """Ensure large repos with known total events are extracted together across multiple time windows."""
+    output_dir = tmp_path / "large_batch_test"
+    output_dir.mkdir()
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2021, 9, 1, tzinfo=timezone.utc)
+
+    windows = ege.split_time_range_into_windows(since, until, num_windows=3)
+    assert len(windows) == 3
+    assert windows[0].since_dt == since
+    assert windows[-1].until_dt == until
+
+    header = ",".join(f'"{c}"' for c in ege.EXPORT_COLUMNS)
+    win_responses = []
+    for idx in range(3):
+        c1 = [f"v_{i}" for i in range(len(ege.EXPORT_COLUMNS))]
+        c1[0] = "microsoft/vscode"
+        c1[3] = f"2020-1{idx}-01 00:00:00"
+        c2 = [f"v_{i}" for i in range(len(ege.EXPORT_COLUMNS))]
+        c2[0] = "microsoft/PowerToys"
+        c2[3] = f"2020-1{idx}-02 00:00:00"
+        l1 = ",".join('"' + c + '"' for c in c1)
+        l2 = ",".join('"' + c + '"' for c in c2)
+        win_responses.append(FakeResponse(chunks=[f"{header}\n{l1}\n{l2}\n".encode("utf-8")]))
+
+    pop_csv = '"repo_name","event_type","date","event_count"\n"microsoft/vscode","WatchEvent","2020-10-01",5\n'
+    session = FakeSession([FakeResponse(text=pop_csv)] + win_responses)
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    repos = ["microsoft/vscode", "microsoft/PowerToys"]
+    repo_totals = {"microsoft/vscode": 500_000, "microsoft/PowerToys": 350_000}
+    results = ege.extract_org_repos_events(
+        client,
+        repos,
+        since,
+        until,
+        str(output_dir),
+        repo_total_events=repo_totals,
+        max_chunk_rows=200_000,
+        fmt="csv",
+    )
+    assert len(results) == 2
+    by_repo = {r["repo"]: r for r in results}
+    assert by_repo["microsoft/vscode"]["written_rows"] == 3
+    assert by_repo["microsoft/PowerToys"]["written_rows"] == 3
+    # 1 popularity query + 3 multi-repo window queries = 4 requests total
+    assert len(session.calls) == 4
+
+

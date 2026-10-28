@@ -86,3 +86,17 @@ def plot_multi_shapiro_histogram_graph(df: DataFrame, col_list: Optional[List[st
     plt.show()
 
 
+from software_team_performance.extraction.data_extraction import (
+    render_interactive_repo_table,
+    summarize_extracted_repositories,
+)
+
+__all__ = [
+    "plot_multi_line_chart",
+    "plot_multi_shapiro_histogram_graph",
+    "render_interactive_repo_table",
+    "summarize_extracted_repositories",
+]
+
+
+

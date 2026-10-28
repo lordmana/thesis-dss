@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import hashlib
 import json
@@ -111,7 +112,7 @@ EXPORT_COLUMN_SPECS: Tuple[Tuple[str, str], ...] = (
 EXPORT_COLUMNS: Tuple[str, ...] = tuple(col for col, _ in EXPORT_COLUMN_SPECS)
 
 _EXCEPTION_MARKER_RE = re.compile(
-    r"(__exception__|Code:\s*\d+\.\s*DB::Exception|[Qq]uota.*exceeded|QUOTA_EXCEEDED)"
+    r"(__exception__|Code:\s*\d+\.\s*DB::Exception)"
 )
 
 
@@ -242,6 +243,84 @@ def build_events_chunk_query(
     return sql, params
 
 
+def build_multi_repo_events_query(
+    repo_fullnames: Sequence[str],
+    since_dt: datetime,
+    until_dt: datetime,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+    fmt: str = "CSVWithNames",
+) -> Tuple[str, Dict[str, str]]:
+    """Build parameterized SQL query and query parameters for multiple repositories."""
+    if not repo_fullnames:
+        raise ValueError("repo_fullnames must not be empty")
+    for r in repo_fullnames:
+        _validate_repo_fullname(r)
+    if not event_types:
+        raise ValueError("event_types must not be empty")
+    if since_dt >= until_dt:
+        raise ValueError(f"since_dt ({since_dt}) must be strictly before until_dt ({until_dt})")
+
+    select_exprs = build_select_clause()
+    sql = (
+        f"SELECT\n    {select_exprs}\n"
+        "FROM github_events\n"
+        "WHERE repo_name IN {repos:Array(String)}\n"
+        "  AND event_type IN {types:Array(String)}\n"
+        "  AND created_at >= {since:DateTime}\n"
+        "  AND created_at < {until:DateTime}\n"
+        "ORDER BY repo_name ASC, created_at ASC, event_type ASC, comment_id ASC\n"
+        f"FORMAT {fmt}"
+    )
+    params = {
+        "repos": format_ch_array_param(repo_fullnames),
+        "types": format_ch_array_param(event_types),
+        "since": format_ch_datetime(since_dt),
+        "until": format_ch_datetime(until_dt),
+    }
+    return sql, params
+
+
+def build_multi_repo_popularity_query(
+    repo_fullnames: Sequence[str],
+    since_dt: datetime,
+    until_dt: datetime,
+    event_types: Sequence[str] = POPULARITY_EVENT_TYPES,
+    fmt: str = "CSVWithNames",
+) -> Tuple[str, Dict[str, str]]:
+    """Build parameterized SQL query for multi-repo daily popularity (WatchEvent & ForkEvent)."""
+    if not repo_fullnames:
+        raise ValueError("repo_fullnames must not be empty")
+    for r in repo_fullnames:
+        _validate_repo_fullname(r)
+    if not event_types:
+        raise ValueError("event_types must not be empty")
+    if since_dt >= until_dt:
+        raise ValueError(f"since_dt ({since_dt}) must be strictly before until_dt ({until_dt})")
+
+    sql = (
+        "SELECT\n"
+        "    repo_name,\n"
+        "    event_type,\n"
+        "    toDate(created_at) AS date,\n"
+        "    count() AS event_count\n"
+        "FROM github_events\n"
+        "WHERE repo_name IN {repos:Array(String)}\n"
+        "  AND event_type IN {types:Array(String)}\n"
+        "  AND created_at >= {since:DateTime}\n"
+        "  AND created_at < {until:DateTime}\n"
+        "GROUP BY repo_name, event_type, date\n"
+        "ORDER BY repo_name ASC, date ASC, event_type ASC\n"
+        f"FORMAT {fmt}"
+    )
+    params = {
+        "repos": format_ch_array_param(repo_fullnames),
+        "types": format_ch_array_param(event_types),
+        "since": format_ch_datetime(since_dt),
+        "until": format_ch_datetime(until_dt),
+    }
+    return sql, params
+
+
 # ---------------------------------------------------------------------------
 # ClickHouse Client & Embedded Exception Detection
 # ---------------------------------------------------------------------------
@@ -338,13 +417,15 @@ def _count_csv_data_rows(file_path: str) -> int:
             return 0
         if not header:
             return 0
+        expected_cols = len(header)
         count = 0
         for row in reader:
             if not any(cell.strip() for cell in row):
                 continue
-            for cell in row:
-                if "__exception__" in cell or "DB::Exception" in cell:
-                    inspect_text_for_ch_exception(cell)
+            if expected_cols <= 1 or len(row) < expected_cols:
+                for cell in row:
+                    if "__exception__" in cell or "DB::Exception" in cell:
+                        inspect_text_for_ch_exception(cell)
             count += 1
         return count
 
@@ -360,6 +441,32 @@ def _count_jsonl_rows(file_path: str) -> int:
             inspect_text_for_ch_exception(stripped)
             count += 1
     return count
+
+
+def iter_decoded_lines(chunk_iter, encoding: str = "utf-8"):
+    """Incrementally decode byte chunks into complete text lines preserving newlines."""
+    csv.field_size_limit(10 * 1024 * 1024)
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    buffer = ""
+    for chunk in chunk_iter:
+        if not chunk:
+            continue
+        buffer += decoder.decode(chunk, final=False)
+        lines = buffer.splitlines(keepends=True)
+        if lines:
+            if lines[-1].endswith(("\n", "\r")):
+                buffer = ""
+                for line in lines:
+                    yield line
+            else:
+                buffer = lines.pop()
+                for line in lines:
+                    yield line
+    buffer += decoder.decode(b"", final=True)
+    if buffer:
+        lines = buffer.splitlines(keepends=True)
+        for line in lines:
+            yield line
 
 
 class ClickHouseClient:
@@ -505,9 +612,8 @@ class ClickHouseClient:
                                     continue
                                 out_f.write(chunk)
                                 decoded = chunk.decode("utf-8", errors="replace")
-                                window = tail_buffer + decoded
-                                inspect_text_for_ch_exception(window)
-                                tail_buffer = decoded[-512:]
+                                tail_buffer = (tail_buffer + decoded)[-4096:]
+                        inspect_text_for_ch_exception(tail_buffer)
 
                         if fmt == "CSVWithNames":
                             actual_rows = _count_csv_data_rows(tmp_path)
@@ -945,6 +1051,134 @@ def extract_repo_popularity_daily(
     return client.stream_to_file(sql, output_path, params=params, fmt="CSVWithNames")
 
 
+def extract_multi_repo_popularity_daily(
+    client: ClickHouseClient,
+    repo_fullnames: Sequence[str],
+    since_dt: datetime,
+    until_dt: datetime,
+    output_dir: str,
+) -> Dict[str, int]:
+    """Aggregate daily WatchEvent & ForkEvent counts for multiple repositories in one query."""
+    if not repo_fullnames:
+        return {}
+
+    needing_repos: List[str] = []
+    row_counts: Dict[str, int] = {}
+
+    for repo in repo_fullnames:
+        _validate_repo_fullname(repo)
+        repo_clean = repo.replace("/", "_")
+        pop_file = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
+        if os.path.exists(pop_file) and os.path.getsize(pop_file) > 0:
+            row_counts[repo] = _count_csv_data_rows(pop_file)
+        else:
+            needing_repos.append(repo)
+            row_counts[repo] = 0
+
+    if not needing_repos:
+        return row_counts
+
+    writers: Dict[str, Tuple[Any, Any, str, str]] = {}
+    pop_header = ['"repo_name"', '"event_type"', '"date"', '"event_count"']
+
+    try:
+        for repo in needing_repos:
+            repo_clean = repo.replace("/", "_")
+            final_path = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
+            part_path = f"{final_path}.part"
+            f = open(part_path, "w", encoding="utf-8", newline="")
+            f.write(",".join(pop_header) + "\n")
+            w = csv.writer(f)
+            writers[repo] = (f, w, part_path, final_path)
+
+        sql, params = build_multi_repo_popularity_query(needing_repos, since_dt, until_dt)
+        url = client.build_request_url(params)
+
+        for attempt in range(1, client.max_retries + 1):
+            client._throttle()
+            try:
+                with client.session.post(
+                    url,
+                    data=sql.encode("utf-8"),
+                    timeout=client.timeout,
+                    stream=True,
+                ) as resp:
+                    if resp.status_code != 200:
+                        body_preview = resp.text[:300]
+                        exc_code = resp.headers.get("X-ClickHouse-Exception-Code")
+                        retryable, too_large, quota_exceeded, retry_after_ts = _classify_ch_error(
+                            body_preview, resp.status_code, exc_code
+                        )
+                        err = ClickHouseError(
+                            f"ClickHouse HTTP {resp.status_code}: {body_preview}",
+                            status_code=resp.status_code,
+                            exception_code=exc_code,
+                            retryable=retryable,
+                            too_large=too_large,
+                            quota_exceeded=quota_exceeded,
+                            retry_after_ts=retry_after_ts,
+                        )
+                        raise err
+
+                    inspect_text_for_ch_exception("", dict(resp.headers))
+                    tail_buffer = ""
+
+                    def chunk_generator():
+                        nonlocal tail_buffer
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            decoded = chunk.decode("utf-8", errors="replace")
+                            tail_buffer = (tail_buffer + decoded)[-4096:]
+                            yield chunk
+                        inspect_text_for_ch_exception(tail_buffer)
+
+                    lines_iter = iter_decoded_lines(chunk_generator())
+                    reader = csv.reader(lines_iter)
+                    try:
+                        next(reader)
+                    except StopIteration:
+                        pass
+
+                    for row in reader:
+                        if not row:
+                            continue
+                        r_name = row[0].strip()
+                        if r_name in writers:
+                            writers[r_name][1].writerow(row)
+                            row_counts[r_name] += 1
+                break
+            except ClickHouseError as ch_err:
+                if ch_err.quota_exceeded or ch_err.too_large or not ch_err.retryable or attempt >= client.max_retries:
+                    raise ch_err
+                wait = client.backoff_base ** (attempt - 1)
+                client.sleep_fn(wait)
+            except requests.RequestException as req_err:
+                if attempt >= client.max_retries:
+                    raise ClickHouseError(f"Stream network error: {req_err}", retryable=True)
+                wait = client.backoff_base ** (attempt - 1)
+                client.sleep_fn(wait)
+
+        for f, _, part_path, final_path in writers.values():
+            f.close()
+            os.replace(part_path, final_path)
+
+        return row_counts
+
+    except Exception:
+        for f, _, part_path, _ in writers.values():
+            try:
+                f.close()
+            except Exception:
+                pass
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
+        raise
+
+
 def assemble_chunks_to_csv(chunk_files: List[str], final_output_path: str) -> int:
     """Stream multiple CSV chunk files into a single ordered CSV file with one header."""
     os.makedirs(os.path.dirname(os.path.abspath(final_output_path)), exist_ok=True)
@@ -1004,6 +1238,332 @@ def assemble_chunks_to_parquet(chunk_files: List[str], final_output_path: str) -
     return total_rows
 
 
+def is_repo_already_extracted(
+    output_dir: str,
+    repo_fullname: str,
+    since_dt: datetime,
+    until_dt: datetime,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+    fmt: str = "csv",
+) -> Optional[Dict[str, Any]]:
+    """Check if repository data and popularity files are already completely extracted."""
+    _validate_repo_fullname(repo_fullname)
+    repo_clean = repo_fullname.replace("/", "_")
+    work_dir = os.path.join(output_dir, f"._chunks_{repo_clean}")
+    sig = compute_query_signature(repo_fullname, since_dt, until_dt, event_types, EXPORT_COLUMNS)
+    manifest_path = os.path.join(work_dir, "_manifest.json")
+
+    final_ext = "parquet" if fmt == "parquet" else "csv"
+    final_file = os.path.join(output_dir, f"{repo_clean}.{final_ext}")
+    pop_file = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
+
+    if os.path.exists(final_file) and os.path.getsize(final_file) > 0:
+        if os.path.exists(pop_file) and os.path.getsize(pop_file) > 0:
+            if os.path.exists(manifest_path):
+                manifest = RepoExtractionManifest(manifest_path, sig)
+                if manifest.windows:
+                    all_done = all(w.get("status") == "done" for w in manifest.windows.values())
+                    no_failed = not any(w.get("status") == "failed" for w in manifest.windows.values())
+                    if all_done and no_failed:
+                        if fmt == "parquet":
+                            try:
+                                written = len(pd.read_parquet(final_file, columns=[]))
+                            except Exception:
+                                written = os.path.getsize(final_file)
+                        else:
+                            written = _count_csv_data_rows(final_file)
+                        return {
+                            "repo": repo_fullname,
+                            "planned_rows": written,
+                            "written_rows": written,
+                            "failed_windows": 0,
+                            "status": "success",
+                            "output_file": final_file,
+                        }
+    return None
+
+
+def plan_multi_repo_batches(
+    repos_to_extract: Sequence[str],
+    repo_total_events: Dict[str, int],
+    max_chunk_rows: int = DEFAULT_MAX_CHUNK_ROWS,
+) -> Tuple[List[List[str]], List[str]]:
+    """Partition repositories into batched multi-repo groups and single large repo groups."""
+    batched_groups: List[List[str]] = []
+    large_repos: List[str] = []
+
+    current_batch: List[str] = []
+    current_batch_events = 0
+
+    for repo in repos_to_extract:
+        events = repo_total_events.get(repo)
+        if events is None or events > max_chunk_rows:
+            large_repos.append(repo)
+        else:
+            if current_batch and (current_batch_events + events > max_chunk_rows):
+                batched_groups.append(current_batch)
+                current_batch = [repo]
+                current_batch_events = events
+            else:
+                current_batch.append(repo)
+                current_batch_events += events
+
+    if current_batch:
+        batched_groups.append(current_batch)
+
+    return batched_groups, large_repos
+
+
+def split_time_range_into_windows(
+    since_dt: datetime,
+    until_dt: datetime,
+    num_windows: int,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+) -> List[TimeWindow]:
+    """Split [since_dt, until_dt) into num_windows contiguous TimeWindow segments aligned to whole days."""
+    if num_windows <= 1:
+        return [TimeWindow(since_dt, until_dt, event_types=tuple(event_types))]
+    total_seconds = (until_dt - since_dt).total_seconds()
+    step = total_seconds / num_windows
+    windows: List[TimeWindow] = []
+    cur = since_dt
+    for i in range(num_windows):
+        if i == num_windows - 1:
+            nxt = until_dt
+        else:
+            raw_nxt = since_dt + timedelta(seconds=step * (i + 1))
+            nxt = raw_nxt.replace(hour=0, minute=0, second=0, microsecond=0)
+            if nxt <= cur:
+                nxt = raw_nxt.replace(minute=0, second=0, microsecond=0)
+            if nxt <= cur or nxt >= until_dt:
+                nxt = cur + timedelta(seconds=max(1, int(step)))
+        if nxt > until_dt:
+            nxt = until_dt
+        if nxt > cur:
+            windows.append(TimeWindow(cur, nxt, event_types=tuple(event_types)))
+            cur = nxt
+    if cur < until_dt:
+        windows.append(TimeWindow(cur, until_dt, event_types=tuple(event_types)))
+    return windows
+
+
+def stream_multi_repo_events(
+    client: ClickHouseClient,
+    batch_repos: Sequence[str],
+    since_dt: datetime,
+    until_dt: datetime,
+    output_dir: str,
+    *,
+    windows: Optional[Sequence[TimeWindow]] = None,
+    event_types: Sequence[str] = EVENT_TYPE_WHITELIST,
+    resume: bool = True,
+    fmt: str = "csv",
+) -> List[Dict[str, Any]]:
+    """Stream events for multiple repositories across one or more time windows and demultiplex to files."""
+    if not batch_repos:
+        return []
+
+    initial_windows = list(windows) if windows else [
+        TimeWindow(since_dt, until_dt, event_types=tuple(event_types))
+    ]
+    header_line = ",".join(f'"{col}"' for col in EXPORT_COLUMNS) + "\n"
+
+    repo_meta: Dict[str, Dict[str, Any]] = {}
+    for repo in batch_repos:
+        _validate_repo_fullname(repo)
+        clean = repo.replace("/", "_")
+        work_dir = os.path.join(output_dir, f"._chunks_{clean}")
+        os.makedirs(work_dir, exist_ok=True)
+        sig = compute_query_signature(repo, since_dt, until_dt, event_types, EXPORT_COLUMNS)
+        manifest_path = os.path.join(work_dir, "_manifest.json")
+        manifest = RepoExtractionManifest(manifest_path, sig)
+        if not resume:
+            manifest.windows = {}
+        repo_meta[repo] = {
+            "clean": clean,
+            "work_dir": work_dir,
+            "manifest": manifest,
+            "completed_chunks": [],
+            "total_rows": 0,
+        }
+
+    window_queue: List[TimeWindow] = list(initial_windows)
+    while window_queue:
+        win = window_queue.pop(0)
+        active_repos: List[str] = []
+        for repo in batch_repos:
+            meta = repo_meta[repo]
+            chunk_file = os.path.join(meta["work_dir"], f"{win.window_id}.csv")
+            if resume and meta["manifest"].is_done(win.window_id) and os.path.exists(chunk_file):
+                meta["completed_chunks"].append(chunk_file)
+                meta["total_rows"] += int(meta["manifest"].windows[win.window_id].get("rows", 0))
+            else:
+                active_repos.append(repo)
+
+        if not active_repos:
+            continue
+
+        win_contexts: Dict[str, Dict[str, Any]] = {}
+        try:
+            for repo in active_repos:
+                meta = repo_meta[repo]
+                chunk_file = os.path.join(meta["work_dir"], f"{win.window_id}.csv")
+                part_file = f"{chunk_file}.part"
+                f = open(part_file, "w", encoding="utf-8", newline="")
+                f.write(header_line)
+                w = csv.writer(f)
+                win_contexts[repo] = {
+                    "chunk_file": chunk_file,
+                    "part_file": part_file,
+                    "file": f,
+                    "writer": w,
+                    "rows": 0,
+                }
+
+            sql, params = build_multi_repo_events_query(
+                active_repos, win.since_dt, win.until_dt, win.event_types, fmt="CSVWithNames"
+            )
+            url = client.build_request_url(params)
+
+            for attempt in range(1, client.max_retries + 1):
+                client._throttle()
+                try:
+                    with client.session.post(
+                        url,
+                        data=sql.encode("utf-8"),
+                        timeout=client.timeout,
+                        stream=True,
+                    ) as resp:
+                        if resp.status_code != 200:
+                            body_preview = resp.text[:300]
+                            exc_code = resp.headers.get("X-ClickHouse-Exception-Code")
+                            retryable, too_large, quota_exceeded, retry_after_ts = _classify_ch_error(
+                                body_preview, resp.status_code, exc_code
+                            )
+                            err = ClickHouseError(
+                                f"ClickHouse HTTP {resp.status_code}: {body_preview}",
+                                status_code=resp.status_code,
+                                exception_code=exc_code,
+                                retryable=retryable,
+                                too_large=too_large,
+                                quota_exceeded=quota_exceeded,
+                                retry_after_ts=retry_after_ts,
+                            )
+                            raise err
+
+                        inspect_text_for_ch_exception("", dict(resp.headers))
+                        tail_buffer = ""
+
+                        def chunk_generator():
+                            nonlocal tail_buffer
+                            for chunk in resp.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                decoded = chunk.decode("utf-8", errors="replace")
+                                tail_buffer = (tail_buffer + decoded)[-4096:]
+                                yield chunk
+                            inspect_text_for_ch_exception(tail_buffer)
+
+                        lines_iter = iter_decoded_lines(chunk_generator())
+                        reader = csv.reader(lines_iter)
+                        try:
+                            next(reader)
+                        except StopIteration:
+                            pass
+
+                        for row in reader:
+                            if not row:
+                                continue
+                            r_name = row[0].strip()
+                            if r_name in win_contexts:
+                                ctx = win_contexts[r_name]
+                                ctx["writer"].writerow(row)
+                                ctx["rows"] += 1
+                    break
+                except ClickHouseError as ch_err:
+                    if ch_err.quota_exceeded or ch_err.too_large or not ch_err.retryable or attempt >= client.max_retries:
+                        raise ch_err
+                    for ctx in win_contexts.values():
+                        ctx["file"].seek(0)
+                        ctx["file"].truncate(0)
+                        ctx["file"].write(header_line)
+                        ctx["rows"] = 0
+                    wait = client.backoff_base ** (attempt - 1)
+                    client.sleep_fn(wait)
+                except requests.RequestException as req_err:
+                    if attempt >= client.max_retries:
+                        raise ClickHouseError(f"Stream network error: {req_err}", retryable=True)
+                    for ctx in win_contexts.values():
+                        ctx["file"].seek(0)
+                        ctx["file"].truncate(0)
+                        ctx["file"].write(header_line)
+                        ctx["rows"] = 0
+                    wait = client.backoff_base ** (attempt - 1)
+                    client.sleep_fn(wait)
+
+            for repo, ctx in win_contexts.items():
+                ctx["file"].close()
+                os.replace(ctx["part_file"], ctx["chunk_file"])
+                meta = repo_meta[repo]
+                meta["manifest"].mark_done(win.window_id, ctx["chunk_file"], ctx["rows"])
+                meta["completed_chunks"].append(ctx["chunk_file"])
+                meta["total_rows"] += ctx["rows"]
+
+        except ClickHouseError as e:
+            for ctx in win_contexts.values():
+                try:
+                    ctx["file"].close()
+                except Exception:
+                    pass
+                if os.path.exists(ctx["part_file"]):
+                    try:
+                        os.remove(ctx["part_file"])
+                    except Exception:
+                        pass
+            if e.too_large:
+                try:
+                    w1, w2 = split_window_in_half(win)
+                    window_queue.insert(0, w2)
+                    window_queue.insert(0, w1)
+                    continue
+                except RuntimeError:
+                    pass
+            raise
+        except Exception:
+            for ctx in win_contexts.values():
+                try:
+                    ctx["file"].close()
+                except Exception:
+                    pass
+                if os.path.exists(ctx["part_file"]):
+                    try:
+                        os.remove(ctx["part_file"])
+                    except Exception:
+                        pass
+            raise
+
+    results: List[Dict[str, Any]] = []
+    for repo in batch_repos:
+        meta = repo_meta[repo]
+        final_ext = "parquet" if fmt == "parquet" else "csv"
+        final_file = os.path.join(output_dir, f"{meta['clean']}.{final_ext}")
+        if fmt == "parquet":
+            written = assemble_chunks_to_parquet(meta["completed_chunks"], final_file)
+        else:
+            written = assemble_chunks_to_csv(meta["completed_chunks"], final_file)
+
+        results.append({
+            "repo": repo,
+            "planned_rows": meta["total_rows"],
+            "written_rows": written,
+            "failed_windows": 0,
+            "status": "success",
+            "output_file": final_file,
+        })
+
+    return results
+
+
 def extract_repo_events(
     client: ClickHouseClient,
     repo_fullname: str,
@@ -1033,29 +1593,13 @@ def extract_repo_events(
     final_file = os.path.join(output_dir, f"{repo_clean}.{final_ext}")
     pop_file = os.path.join(output_dir, f"{repo_clean}_popularity_daily.csv")
 
-    if resume and os.path.exists(final_file) and os.path.getsize(final_file) > 0:
-        if os.path.exists(pop_file) and os.path.getsize(pop_file) > 0:
-            if os.path.exists(manifest_path) and manifest.windows:
-                all_done = all(w.get("status") == "done" for w in manifest.windows.values())
-                no_failed = not any(w.get("status") == "failed" for w in manifest.windows.values())
-                if all_done and no_failed:
-                    if fmt == "parquet":
-                        written = 0
-                        try:
-                            written = len(pd.read_parquet(final_file, columns=[]))
-                        except Exception:
-                            written = os.path.getsize(final_file)
-                    else:
-                        written = _count_csv_data_rows(final_file)
-                    print(f"Repo {repo_fullname} is already completely extracted at {final_file}. Skipping.")
-                    return {
-                        "repo": repo_fullname,
-                        "planned_rows": written,
-                        "written_rows": written,
-                        "failed_windows": 0,
-                        "status": "success",
-                        "output_file": final_file,
-                    }
+    if resume:
+        already = is_repo_already_extracted(
+            output_dir, repo_fullname, since_dt, until_dt, event_types=event_types, fmt=fmt
+        )
+        if already is not None:
+            print(f"Repo {repo_fullname} is already completely extracted at {already['output_file']}. Skipping.")
+            return already
 
     initial_windows = plan_repo_windows(
         client, repo_fullname, since_dt, until_dt, max_chunk_rows, max_chunk_bytes, event_types
@@ -1134,6 +1678,130 @@ def extract_repo_events(
         "status": "success" if not failed_windows else "failed",
         "output_file": final_file if not failed_windows else None,
     }
+
+
+def extract_org_repos_events(
+    client: ClickHouseClient,
+    repos_to_extract: Sequence[str],
+    since_dt: datetime,
+    until_dt: datetime,
+    output_dir: str,
+    *,
+    repo_total_events: Optional[Dict[str, int]] = None,
+    max_chunk_rows: int = DEFAULT_MAX_CHUNK_ROWS,
+    resume: bool = True,
+    fmt: str = "csv",
+) -> List[Dict[str, Any]]:
+    """Extract events and daily popularity for organization repositories efficiently."""
+    repo_total_events = repo_total_events or {}
+    results: List[Dict[str, Any]] = []
+    remaining_repos: List[str] = []
+
+    for r in repos_to_extract:
+        if resume:
+            already = is_repo_already_extracted(output_dir, r, since_dt, until_dt, fmt=fmt)
+            if already is not None:
+                print(f"Repo {r} is already completely extracted at {already['output_file']}. Skipping.")
+                results.append(already)
+                continue
+        remaining_repos.append(r)
+
+    if not remaining_repos:
+        return results
+
+    if len(remaining_repos) == 1:
+        r = remaining_repos[0]
+        res = extract_repo_events(
+            client,
+            r,
+            since_dt,
+            until_dt,
+            output_dir,
+            max_chunk_rows=max_chunk_rows,
+            resume=resume,
+            fmt=fmt,
+        )
+        results.append(res)
+        return results
+
+    # 1. Multi-repo popularity daily in a single query
+    try:
+        extract_multi_repo_popularity_daily(client, remaining_repos, since_dt, until_dt, output_dir)
+    except Exception as e:
+        if isinstance(e, ClickHouseError) and e.quota_exceeded:
+            raise e
+        warnings.warn(f"Failed multi-repo popularity daily extraction: {e}", RuntimeWarning)
+
+    # 2. Partition into multi-repo batches and oversized individual repos
+    batched_groups, large_repos = plan_multi_repo_batches(
+        remaining_repos, repo_total_events, max_chunk_rows=max_chunk_rows
+    )
+
+    # 3. Extract batched groups
+    for batch in batched_groups:
+        if len(batch) > 1:
+            print(f"\n>>> [批量抽取] 联合流式抽取 {len(batch)} 个仓库: {', '.join(batch)}...")
+        else:
+            print(f"\n>>> [批量抽取] 流式抽取仓库: {batch[0]}...")
+        try:
+            batch_res = stream_multi_repo_events(
+                client, batch, since_dt, until_dt, output_dir, fmt=fmt
+            )
+            results.extend(batch_res)
+        except ClickHouseError as e:
+            if e.quota_exceeded:
+                raise e
+            if e.too_large:
+                print(f"Batch exceeded size limit, falling back to per-repo extraction...")
+                for r in batch:
+                    res = extract_repo_events(
+                        client, r, since_dt, until_dt, output_dir,
+                        max_chunk_rows=max_chunk_rows, resume=resume, fmt=fmt,
+                    )
+                    results.append(res)
+            else:
+                raise e
+
+    # 4. Extract large repos via multi-repo time-windowed batching when event counts are known
+    known_large = [r for r in large_repos if r in repo_total_events]
+    unknown_large = [r for r in large_repos if r not in repo_total_events]
+
+    if known_large:
+        total_large_events = sum(max(1, repo_total_events[r]) for r in known_large)
+        max_window_rows = max(max_chunk_rows * 2, 400_000)
+        num_windows = max(2, (total_large_events + max_window_rows - 1) // max_window_rows)
+        windows = split_time_range_into_windows(since_dt, until_dt, num_windows)
+        print(
+            f"\n>>> [批量分窗抽取] 联合分 {len(windows)} 个时间窗流式抽取 {len(known_large)} 个大型仓库: "
+            f"{', '.join(known_large)}..."
+        )
+        try:
+            large_res = stream_multi_repo_events(
+                client,
+                known_large,
+                since_dt,
+                until_dt,
+                output_dir,
+                windows=windows,
+                resume=resume,
+                fmt=fmt,
+            )
+            results.extend(large_res)
+        except ClickHouseError as e:
+            if e.quota_exceeded:
+                raise e
+            print(f"Windowed multi-repo batch failed ({e}), falling back to per-repo extraction...")
+            unknown_large = known_large + unknown_large
+
+    for repo in unknown_large:
+        print(f"\n>>> [单仓下钻] 独立抽取大型仓库: {repo}...")
+        res = extract_repo_events(
+            client, repo, since_dt, until_dt, output_dir,
+            max_chunk_rows=max_chunk_rows, resume=resume, fmt=fmt,
+        )
+        results.append(res)
+
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -1792,35 +2460,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"No repositories selected for extraction for {target_name}.", file=sys.stdout)
             return 0
 
-        print(f"\nStarting extraction for {len(repos_to_extract)} repositories...")
-        results = []
-        has_failure = False
+        repo_total_events: Dict[str, int] = {}
+        if args.stats_cache_file and os.path.exists(args.stats_cache_file):
+            loaded_stats = load_stats_cache(args.stats_cache_file)
+            for r_name, r_stats in loaded_stats.items():
+                repo_total_events[r_name] = r_stats[0]
 
-        for idx, repo_fullname in enumerate(repos_to_extract, 1):
-            print(f"\n[{idx}/{len(repos_to_extract)}] Processing {repo_fullname}...")
-            res = extract_repo_events(
-                client,
-                repo_fullname,
-                since_dt,
-                until_dt,
-                args.output_dir,
-                max_chunk_rows=args.chunk_rows,
-                resume=args.resume,
-                fmt=args.format,
-            )
-            results.append(res)
-            if res["status"] != "success":
-                has_failure = True
-                print(f"Extraction failed for {repo_fullname}: {res}")
-            else:
-                print(f"Completed {repo_fullname}: {res['written_rows']} rows written to {res['output_file']}")
+        if 'manifest_df' in locals() and manifest_df is not None:
+            if "full_name" in manifest_df.columns and "ch_events_in_window" in manifest_df.columns:
+                for _, m_row in manifest_df.iterrows():
+                    fn = m_row["full_name"]
+                    ev = m_row.get("ch_events_in_window")
+                    if ev and str(ev).isdigit():
+                        repo_total_events[fn] = int(ev)
+
+        print(f"\nStarting extraction for {len(repos_to_extract)} repositories...")
+        results = extract_org_repos_events(
+            client,
+            repos_to_extract,
+            since_dt,
+            until_dt,
+            args.output_dir,
+            repo_total_events=repo_total_events,
+            max_chunk_rows=args.chunk_rows,
+            resume=args.resume,
+            fmt=args.format,
+        )
+        has_failure = any(r.get("status") != "success" for r in results)
 
         # Print summary table
         print("\n" + "=" * 78)
         print(f"{'Repository':<35} | {'Planned':<10} | {'Written':<10} | {'Failed Chunks':<13} | {'Status':<8}")
         print("-" * 78)
         for r in results:
-            print(f"{r['repo']:<35} | {r['planned_rows']:<10} | {r['written_rows']:<10} | {r['failed_windows']:<13} | {r['status']:<8}")
+            print(f"{r['repo']:<35} | {r['planned_rows']:<10} | {r['written_rows']:<10} | {r.get('failed_windows', 0):<13} | {r['status']:<8}")
         print("=" * 78)
 
         return 1 if has_failure else 0
