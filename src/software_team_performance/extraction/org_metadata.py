@@ -154,6 +154,37 @@ ORG_METADATA_MAP: Dict[str, Dict[str, str]] = {
     "voxpupuli": {"enterprise": "Vox Pupuli", "continent": "Europe", "country": "International", "org_category": "Open Source / Foundation"},
     "YunoHost-Apps": {"enterprise": "YunoHost", "continent": "Europe", "country": "France", "org_category": "Open Source / Foundation"},
     "yiisoft": {"enterprise": "Yii Software", "continent": "Europe", "country": "International", "org_category": "Open Source / Foundation"},
+
+    # East Asia - China (4)
+    "alibaba": {"enterprise": "Alibaba Group", "continent": "Asia", "country": "China", "org_category": "Tech Enterprise"},
+    "pingcap": {"enterprise": "PingCAP", "continent": "Asia", "country": "China", "org_category": "Tech Enterprise"},
+    "ant-design": {"enterprise": "Ant Group", "continent": "Asia", "country": "China", "org_category": "Tech Enterprise"},
+    "Tencent": {"enterprise": "Tencent Holdings", "continent": "Asia", "country": "China", "org_category": "Tech Enterprise"},
+
+    # East Asia - Japan & South Korea (2)
+    "line": {"enterprise": "LY Corporation", "continent": "Asia", "country": "Japan", "org_category": "Tech Enterprise"},
+    "naver": {"enterprise": "Naver Corporation", "continent": "Asia", "country": "South Korea", "org_category": "Tech Enterprise"},
+
+    # South Asia - India & Regional (4)
+    "hasura": {"enterprise": "Hasura", "continent": "Asia", "country": "India", "org_category": "Tech Enterprise"},
+    "postmanlabs": {"enterprise": "Postman", "continent": "Asia", "country": "India", "org_category": "Tech Enterprise"},
+    "razorpay": {"enterprise": "Razorpay", "continent": "Asia", "country": "India", "org_category": "Tech Enterprise"},
+    "fossasia": {"enterprise": "FOSSASIA", "continent": "Asia", "country": "International (Asia)", "org_category": "Open Source / Foundation"},
+
+    # Southeast Asia - Singapore & Indonesia (3)
+    "GovTechSG": {"enterprise": "Government Technology Agency of Singapore", "continent": "Asia", "country": "Singapore", "org_category": "Government"},
+    "gojek": {"enterprise": "GoTo Group", "continent": "Asia", "country": "Indonesia", "org_category": "Tech Enterprise"},
+    "grab": {"enterprise": "Grab", "continent": "Asia", "country": "Singapore", "org_category": "Tech Enterprise"},
+
+    # Africa - Pan-African, South Africa, Kenya, Tunisia (4)
+    "kobotoolbox": {"enterprise": "KoboToolbox", "continent": "Africa", "country": "International / Africa", "org_category": "Open Source / Foundation"},
+    "OpenUpSA": {"enterprise": "OpenUp South Africa", "continent": "Africa", "country": "South Africa", "org_category": "Non-Profit / Civic Tech"},
+    "ushahidi": {"enterprise": "Ushahidi", "continent": "Africa", "country": "Kenya", "org_category": "Non-Profit / Civic Tech"},
+    "instadeepai": {"enterprise": "InstaDeep (BioNTech)", "continent": "Africa", "country": "Tunisia", "org_category": "Tech Enterprise"},
+
+    # Latin America - Brazil & Argentina (2)
+    "vtex": {"enterprise": "VTEX", "continent": "South America", "country": "Brazil", "org_category": "Tech Enterprise"},
+    "mercadolibre": {"enterprise": "Mercado Libre", "continent": "South America", "country": "Argentina", "org_category": "Tech Enterprise"},
 }
 
 
