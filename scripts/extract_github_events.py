@@ -1880,6 +1880,36 @@ def load_stats_cache(cache_path: str) -> Dict[str, Tuple[int, int, int, int]]:
     return stats
 
 
+def append_stats_to_cache(cache_path: str, new_stats: Dict[str, Tuple[int, int, int, int]]) -> None:
+    """Incrementally append newly fetched repo statistics to the cache file."""
+    if not new_stats or not os.path.exists(cache_path):
+        return
+    rows = [
+        {
+            "repo_name": name,
+            "total_events": stat[0],
+            "pr_24m": stat[1],
+            "active_years": stat[2],
+            "span_days": stat[3],
+        }
+        for name, stat in new_stats.items()
+    ]
+    df_new = pd.DataFrame(rows)
+    try:
+        if cache_path.endswith(".parquet"):
+            df_old = pd.read_parquet(cache_path)
+            df_combined = pd.concat([df_old, df_new], ignore_index=True).drop_duplicates(
+                subset=["repo_name"], keep="last"
+            )
+            tmp_path = f"{cache_path}.tmp"
+            df_combined.to_parquet(tmp_path, engine="fastparquet", index=False)
+            os.replace(tmp_path, cache_path)
+        else:
+            df_new.to_csv(cache_path, mode="a", header=False, index=False)
+    except Exception as e:
+        warnings.warn(f"Failed to append new stats to {cache_path}: {e}", RuntimeWarning)
+
+
 def prefetch_repo_stats(
     client: ClickHouseClient,
     orgs: Sequence[str],
@@ -2036,62 +2066,83 @@ def filter_and_select_org_repos(
     until_dt: datetime,
     min_pr_events_last24m: int = 200,
     stats_cache: Optional[Dict[str, Tuple[int, int, int, int]]] = None,
+    stats_cache_file: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Filter candidates using precomputed stats cache or a single ClickHouse aggregation query."""
     if not candidates:
         return [], []
 
-    ch_stats = {}
+    ch_stats: Dict[str, Tuple[int, int, int, int]] = {}
+    missing_repos: List[str] = []
+
     if stats_cache is not None:
         for c in candidates:
             name = c["full_name"]
             if name in stats_cache:
                 ch_stats[name] = stats_cache[name]
+            else:
+                missing_repos.append(name)
     else:
-        if client is None:
-            raise ValueError("ClickHouseClient must be provided when stats_cache is None")
-        repo_names = [c["full_name"] for c in candidates]
-        last24m_start = until_dt - timedelta(days=730)
+        missing_repos = [c["full_name"] for c in candidates]
 
-        sql = (
-            "SELECT\n"
-            "    repo_name,\n"
-            "    count() AS total_events,\n"
-            "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS pr_24m,\n"
-            "    uniqExact(toYear(created_at)) AS active_years,\n"
-            "    dateDiff('day', min(created_at), max(created_at)) AS span_days\n"
-            "FROM github_events\n"
-            "WHERE repo_name IN {repos:Array(String)}\n"
-            "  AND created_at >= {since:DateTime}\n"
-            "  AND created_at < {until:DateTime}\n"
-            "GROUP BY repo_name\n"
-            "FORMAT TSV"
-        )
-        params = {
-            "repos": format_ch_array_param(repo_names),
-            "since": format_ch_datetime(since_dt),
-            "until": format_ch_datetime(until_dt),
-            "since_24m": format_ch_datetime(last24m_start),
-        }
-        raw = client.query_text(sql, params)
-        for line in raw.strip().split("\n"):
-            if not line.strip():
-                continue
-            parts = line.split("\t")
-            if len(parts) >= 5:
-                ch_stats[parts[0].strip()] = (
-                    int(parts[1].strip()),
-                    int(parts[2].strip()),
-                    int(parts[3].strip()),
-                    int(parts[4].strip()),
-                )
-            elif len(parts) >= 3:
-                ch_stats[parts[0].strip()] = (
-                    int(parts[1].strip()),
-                    int(parts[2].strip()),
-                    0,
-                    0,
-                )
+    if missing_repos:
+        if client is None:
+            if stats_cache is None:
+                raise ValueError("ClickHouseClient must be provided when stats_cache is None")
+        else:
+            repo_names = missing_repos
+            last24m_start = until_dt - timedelta(days=730)
+
+            sql = (
+                "SELECT\n"
+                "    repo_name,\n"
+                "    count() AS total_events,\n"
+                "    countIf(event_type = 'PullRequestEvent' AND created_at >= {since_24m:DateTime}) AS pr_24m,\n"
+                "    uniqExact(toYear(created_at)) AS active_years,\n"
+                "    dateDiff('day', min(created_at), max(created_at)) AS span_days\n"
+                "FROM github_events\n"
+                "WHERE repo_name IN {repos:Array(String)}\n"
+                "  AND created_at >= {since:DateTime}\n"
+                "  AND created_at < {until:DateTime}\n"
+                "GROUP BY repo_name\n"
+                "FORMAT TSV"
+            )
+            params = {
+                "repos": format_ch_array_param(repo_names),
+                "since": format_ch_datetime(since_dt),
+                "until": format_ch_datetime(until_dt),
+                "since_24m": format_ch_datetime(last24m_start),
+            }
+            raw = client.query_text(sql, params)
+            new_fetched_stats: Dict[str, Tuple[int, int, int, int]] = {}
+            for line in raw.strip().split("\n"):
+                if not line.strip():
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 5:
+                    stat_val = (
+                        int(parts[1].strip()),
+                        int(parts[2].strip()),
+                        int(parts[3].strip()),
+                        int(parts[4].strip()),
+                    )
+                    ch_stats[parts[0].strip()] = stat_val
+                    new_fetched_stats[parts[0].strip()] = stat_val
+                elif len(parts) >= 3:
+                    stat_val = (
+                        int(parts[1].strip()),
+                        int(parts[2].strip()),
+                        0,
+                        0,
+                    )
+                    ch_stats[parts[0].strip()] = stat_val
+                    new_fetched_stats[parts[0].strip()] = stat_val
+
+            if stats_cache is not None:
+                stats_cache.update(new_fetched_stats)
+
+            if stats_cache_file and os.path.exists(stats_cache_file) and new_fetched_stats:
+                append_stats_to_cache(stats_cache_file, new_fetched_stats)
 
     effective_until_year = (until_dt - timedelta(seconds=1)).year
     expected_years = max(1, len(set(range(since_dt.year, effective_until_year + 1))))
@@ -2422,11 +2473,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             manifest_df["selected"].str.strip().str.lower().isin(["true", "1"])
                         ]
                         repos_to_extract = selected_rows["full_name"].tolist()
-                        print(
-                            f"Resuming from existing selection manifest at {manifest_path} "
-                            f"(loaded {len(repos_to_extract)} selected repos)."
-                        )
-                        reused_manifest = True
+                        event_counts = manifest_df.get("ch_events_in_window", pd.Series(["0"])).astype(str).str.strip()
+                        has_real_stats = any(s not in ("", "0") for s in event_counts)
+                        if repos_to_extract or has_real_stats:
+                            print(
+                                f"Resuming from existing selection manifest at {manifest_path} "
+                                f"(loaded {len(repos_to_extract)} selected repos)."
+                            )
+                            reused_manifest = True
+                        else:
+                            print(
+                                f"Existing selection manifest at {manifest_path} contains 0 selected repos "
+                                f"and zero event stats (likely caused by a stale cache miss). Re-evaluating..."
+                            )
                 except Exception as e:
                     warnings.warn(f"Failed to read selection manifest {manifest_path}: {e}", RuntimeWarning)
 
@@ -2449,6 +2508,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     since_dt=since_dt,
                     until_dt=until_dt,
                     stats_cache=stats_cache,
+                    stats_cache_file=args.stats_cache_file,
                 )
                 save_selection_manifest(manifest_rows, manifest_path)
                 print(f"Saved selection manifest to {manifest_path} (selected {len(selected)} repos).")

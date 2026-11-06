@@ -721,6 +721,47 @@ def test_filter_and_select_org_repos_from_stats_cache():
     assert manifest[1]["reason"] == "low_pr_activity"
 
 
+def test_filter_and_select_org_repos_cache_miss_fallback_to_clickhouse(tmp_path):
+    candidates = [
+        {"full_name": "org/repo_cached", "stars": 100},
+        {"full_name": "org/repo_missed", "stars": 500},
+    ]
+    # stats_cache only has repo_cached (which is low activity)
+    stats_cache = {
+        "org/repo_cached": (10, 5, 1, 10),
+    }
+    # Mock ClickHouse response for repo_missed
+    mock_tsv = "org/repo_missed\t6000\t500\t5\t1500\n"
+    session = FakeSession([FakeResponse(text=mock_tsv)])
+    client = ege.ClickHouseClient(session=session, min_interval_sec=0, sleep_fn=lambda _: None)
+
+    cache_file = tmp_path / "cache.csv"
+    cache_file.write_text("repo_name,total_events,pr_24m,active_years,span_days\norg/repo_cached,10,5,1,10\n", encoding="utf-8")
+
+    since = datetime(2020, 9, 1, tzinfo=timezone.utc)
+    until = datetime(2025, 10, 1, tzinfo=timezone.utc)
+
+    selected, manifest = ege.filter_and_select_org_repos(
+        client=client,
+        candidates=candidates,
+        target_amount=1,
+        since_dt=since,
+        until_dt=until,
+        min_pr_events_last24m=200,
+        stats_cache=stats_cache,
+        stats_cache_file=str(cache_file),
+    )
+
+    assert len(selected) == 1
+    assert selected[0]["full_name"] == "org/repo_missed"
+    assert "org/repo_missed" in stats_cache
+    assert stats_cache["org/repo_missed"] == (6000, 500, 5, 1500)
+
+    # Check cache file appended
+    content = cache_file.read_text(encoding="utf-8")
+    assert "org/repo_missed,6000,500,5,1500" in content
+
+
 def test_main_selection_manifest_resume_avoids_github_api(monkeypatch, tmp_path):
     org_dir = tmp_path / "testorg"
     org_dir.mkdir(parents=True)

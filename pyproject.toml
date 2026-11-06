@@ -7,11 +7,13 @@ requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.13.5",
     "fastparquet>=2024.11.0",
+    "marimo>=0.25.2",
     "matplotlib>=3.9.4",
     "networkx>=3.2.1",
     "nltk>=3.10.3",
     "numpy>=2.0.2",
     "pandas>=2.3.3",
+    "polars>=2.0.0",
     "requests>=2.32.5",
     "scikit-learn>=1.6.1",
     "scipy>=1.13.1",

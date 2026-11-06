@@ -1,6 +1,9 @@
 import json
 import os
+import re
 import time
+from urllib.parse import quote
+
 import pandas as pd
 import requests
 import asyncio
@@ -17,6 +20,9 @@ if GITHUB_TOKEN:
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 CACHE_FILE = PROJECT_ROOT / "data" / "cache" / "user_type_cache.json"
+_KNOWN_GITHUB_TYPES = {"Bot", "User", "Organization"}
+_MAX_RATE_LIMIT_RETRIES = 2
+_MAX_RATE_LIMIT_WAIT = 60
 
 
 def load_cache() -> dict:
@@ -32,70 +38,169 @@ def save_cache(cache: dict):
 
 
 def verify_github_users(usernames: list[str]) -> pd.DataFrame:
-    """批量查询 GitHub 用户类型，返回结构化验证结果"""
+    """查询账号类型；未知结果保持为 pd.NA，避免误判为真人或 Bot。"""
     cache = load_cache()
     results = []
 
     for name in usernames:
-        # 去除 [bot] 后缀以便兼容 API 查询（API 通常接受完整名或主名）
-        clean_name = name.strip()
-
-        if clean_name in cache:
-            results.append(cache[clean_name])
+        clean_name = name.strip() if isinstance(name, str) else ""
+        if not clean_name:
+            results.append(_verification_record(name, "InvalidInput"))
             continue
 
-        url = f"https://api.github.com/users/{clean_name}"
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                record = {
-                    "username": clean_name,
-                    "exists": True,
-                    "github_type": data.get("type"),  # 'Bot', 'User', 'Organization'
-                    "is_verified_bot": data.get("type") == "Bot",
-                    "created_at": data.get("created_at"),
-                    "bio": data.get("bio", ""),
-                }
-            elif resp.status_code == 404:
-                record = {
-                    "username": clean_name,
-                    "exists": False,
-                    "github_type": "NotFound",
-                    "is_verified_bot": True if "[bot]" in clean_name.lower() else False,
-                    "created_at": None,
-                    "bio": "",
-                }
-            elif resp.status_code in (403, 429):
-                print(f"[RateLimit] 达到 API 限制，等待重试...")
-                time.sleep(60)
-                continue
-            else:
-                record = {
-                    "username": clean_name,
-                    "exists": None,
-                    "github_type": f"Error_{resp.status_code}",
-                    "is_verified_bot": False,
-                    "created_at": None,
-                    "bio": "",
-                }
-        except requests.RequestException as e:
-            record = {
-                "username": clean_name,
-                "exists": None,
-                "github_type": f"Exception_{str(e)}",
-                "is_verified_bot": False,
-                "created_at": None,
-                "bio": "",
-            }
+        cached_record = _cached_verification_record(cache.get(clean_name), clean_name)
+        if cached_record is not None:
+            results.append(cached_record)
+            continue
 
-        cache[clean_name] = record
+        record = None
+        url = f"https://api.github.com/users/{quote(clean_name, safe='')}"
+        for attempt in range(_MAX_RATE_LIMIT_RETRIES + 1):
+            try:
+                resp = requests.get(url, headers=HEADERS, timeout=10)
+            except requests.RequestException as exc:
+                record = _verification_record(clean_name, f"RequestError: {exc}")
+                break
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    record = _verification_record(clean_name, "InvalidResponse")
+                    break
+
+                github_type = data.get("type")
+                if github_type not in _KNOWN_GITHUB_TYPES:
+                    record = _verification_record(
+                        clean_name, "UnknownAccountType", exists=True,
+                        github_type=github_type,
+                    )
+                    break
+
+                record = _verification_record(
+                    clean_name,
+                    "Verified",
+                    exists=True,
+                    github_type=github_type,
+                    created_at=data.get("created_at"),
+                    bio=data.get("bio") or "",
+                )
+                cache[clean_name] = record
+                break
+
+            if resp.status_code == 404:
+                record = _verification_record(clean_name, "NotFound", exists=False)
+                break
+
+            if _is_rate_limited(resp):
+                retry_after = _rate_limit_delay(resp)
+                if (
+                    attempt < _MAX_RATE_LIMIT_RETRIES
+                    and retry_after <= _MAX_RATE_LIMIT_WAIT
+                ):
+                    time.sleep(retry_after)
+                    continue
+                record = _verification_record(
+                    clean_name, "RateLimited", retry_after=retry_after
+                )
+                break
+
+            record = _verification_record(
+                clean_name, f"HTTP_{resp.status_code}"
+            )
+            break
+
+        if record is None:
+            record = _verification_record(clean_name, "Unknown")
+
         results.append(record)
-        time.sleep(0.05)  # 避免突发高频触发限流
+        time.sleep(0.05)
 
     save_cache(cache)
-    
-    return pd.DataFrame(results)
+    result_frame = pd.DataFrame(results)
+    if not result_frame.empty:
+        result_frame["exists"] = pd.array(result_frame["exists"], dtype="boolean")
+        result_frame["is_verified_bot"] = pd.array(
+            result_frame["is_verified_bot"], dtype="boolean"
+        )
+        result_frame["is_non_human"] = pd.array(
+            result_frame["is_non_human"], dtype="boolean"
+        )
+    return result_frame
+
+
+def _verification_record(
+    username,
+    verification_status,
+    *,
+    exists=None,
+    github_type=None,
+    created_at=None,
+    bio="",
+    retry_after=None,
+):
+    verified = github_type in _KNOWN_GITHUB_TYPES
+    return {
+        "username": username,
+        "exists": exists,
+        "github_type": github_type or verification_status,
+        "is_verified_bot": github_type == "Bot" if verified else pd.NA,
+        "is_non_human": github_type in {"Bot", "Organization"} if verified else pd.NA,
+        "verification_status": verification_status,
+        "created_at": created_at,
+        "bio": bio,
+        "retry_after": retry_after,
+    }
+
+
+def _cached_verification_record(record, username):
+    if not isinstance(record, dict):
+        return None
+    github_type = record.get("github_type")
+    if record.get("exists") is not True or github_type not in _KNOWN_GITHUB_TYPES:
+        return None
+    return _verification_record(
+        username,
+        "Verified",
+        exists=True,
+        github_type=github_type,
+        created_at=record.get("created_at"),
+        bio=record.get("bio") or "",
+    )
+
+
+def _is_rate_limited(response):
+    if response.status_code == 429:
+        return True
+    if response.status_code != 403:
+        return False
+    if response.headers.get("X-RateLimit-Remaining") == "0":
+        return True
+    if response.headers.get("Retry-After") is not None:
+        return True
+    try:
+        message = response.json().get("message", "")
+    except (ValueError, AttributeError):
+        return False
+    return bool(re.search(r"rate.?limit|secondary rate", message, re.IGNORECASE))
+
+
+def _rate_limit_delay(response):
+    retry_after = response.headers.get("Retry-After")
+    if retry_after is not None:
+        try:
+            return max(0, int(float(retry_after)))
+        except ValueError:
+            pass
+
+    reset_at = response.headers.get("X-RateLimit-Reset")
+    if reset_at is not None:
+        try:
+            return max(0, int(float(reset_at) - time.time()))
+        except ValueError:
+            pass
+
+    return _MAX_RATE_LIMIT_WAIT
 
 def fetch_users_batch_graphql(usernames, token=GITHUB_TOKEN):
     # 构建 GraphQL 别名查询块

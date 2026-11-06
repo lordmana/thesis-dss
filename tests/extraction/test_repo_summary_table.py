@@ -16,8 +16,8 @@ from software_team_performance.extraction.data_extraction import (
 
 
 def test_org_metadata_completeness_and_tiers():
-    """Verify 100 organizations are mapped with deterministic categories and fallbacks."""
-    assert len(ORG_METADATA_MAP) == 100
+    """Verify 119 organizations are mapped with deterministic categories and fallbacks."""
+    assert len(ORG_METADATA_MAP) == 119
 
     # Test Google entity mapping
     google_meta = get_org_metadata("google")
