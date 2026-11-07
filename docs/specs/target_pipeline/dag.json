@@ -1,0 +1,124 @@
+{
+  "tasks": [
+    {
+      "id": "MVP-01",
+      "wave": 1,
+      "depends_on": [],
+      "read_scope": [
+        "docs/specs/target_pipeline/spec.md"
+      ],
+      "write_scope": [
+        "src/software_team_performance/target_pipeline/__init__.py",
+        "src/software_team_performance/target_pipeline/config.py",
+        "src/software_team_performance/target_pipeline/contracts.py",
+        "tests/target_pipeline/__init__.py",
+        "tests/target_pipeline/conftest.py",
+        "tests/target_pipeline/test_contracts.py"
+      ],
+      "gate": "uv run pytest tests/target_pipeline/test_contracts.py -q"
+    },
+    {
+      "id": "MVP-02",
+      "wave": 2,
+      "depends_on": ["MVP-01"],
+      "read_scope": [
+        "docs/specs/target_pipeline/spec.md",
+        "src/software_team_performance/target_pipeline/config.py",
+        "src/software_team_performance/target_pipeline/contracts.py",
+        "tests/target_pipeline/conftest.py"
+      ],
+      "write_scope": [
+        "src/software_team_performance/target_pipeline/preflight.py",
+        "src/software_team_performance/target_pipeline/flags.py",
+        "src/software_team_performance/target_pipeline/cleaning.py",
+        "tests/target_pipeline/test_preflight_and_cleaning.py"
+      ],
+      "gate": "uv run pytest tests/target_pipeline/test_preflight_and_cleaning.py -q"
+    },
+    {
+      "id": "MVP-03",
+      "wave": 2,
+      "depends_on": ["MVP-01"],
+      "read_scope": [
+        "docs/specs/target_pipeline/spec.md",
+        "src/software_team_performance/target_pipeline/config.py",
+        "src/software_team_performance/target_pipeline/contracts.py",
+        "tests/target_pipeline/conftest.py"
+      ],
+      "write_scope": [
+        "src/software_team_performance/target_pipeline/signals.py",
+        "src/software_team_performance/target_pipeline/calendar.py",
+        "src/software_team_performance/target_pipeline/weekly.py",
+        "tests/target_pipeline/test_signals_and_weekly.py"
+      ],
+      "gate": "uv run pytest tests/target_pipeline/test_signals_and_weekly.py -q"
+    },
+    {
+      "id": "MVP-04",
+      "wave": 2,
+      "depends_on": ["MVP-01"],
+      "read_scope": [
+        "docs/specs/target_pipeline/spec.md",
+        "src/software_team_performance/target_pipeline/config.py",
+        "src/software_team_performance/target_pipeline/contracts.py",
+        "tests/target_pipeline/conftest.py"
+      ],
+      "write_scope": [
+        "src/software_team_performance/target_pipeline/targets.py",
+        "tests/target_pipeline/test_targets.py"
+      ],
+      "gate": "uv run pytest tests/target_pipeline/test_targets.py -q"
+    },
+    {
+      "id": "MVP-05",
+      "wave": 3,
+      "depends_on": ["MVP-03", "MVP-04"],
+      "read_scope": [
+        "docs/specs/target_pipeline/spec.md",
+        "src/software_team_performance/target_pipeline/config.py",
+        "src/software_team_performance/target_pipeline/contracts.py",
+        "src/software_team_performance/target_pipeline/signals.py",
+        "src/software_team_performance/target_pipeline/calendar.py",
+        "src/software_team_performance/target_pipeline/weekly.py",
+        "src/software_team_performance/target_pipeline/targets.py",
+        "tests/target_pipeline/conftest.py"
+      ],
+      "write_scope": [
+        "src/software_team_performance/target_pipeline/comparison.py",
+        "src/software_team_performance/target_pipeline/sensitivity.py",
+        "src/software_team_performance/target_pipeline/assertions.py",
+        "tests/target_pipeline/test_comparison_and_sensitivity.py"
+      ],
+      "gate": "uv run pytest tests/target_pipeline/test_comparison_and_sensitivity.py -q"
+    },
+    {
+      "id": "MVP-06",
+      "wave": 4,
+      "depends_on": ["MVP-02", "MVP-03", "MVP-04", "MVP-05"],
+      "read_scope": [
+        "docs/specs/target_pipeline/spec.md",
+        "src/software_team_performance/target_pipeline/config.py",
+        "src/software_team_performance/target_pipeline/contracts.py",
+        "src/software_team_performance/target_pipeline/preflight.py",
+        "src/software_team_performance/target_pipeline/flags.py",
+        "src/software_team_performance/target_pipeline/cleaning.py",
+        "src/software_team_performance/target_pipeline/signals.py",
+        "src/software_team_performance/target_pipeline/calendar.py",
+        "src/software_team_performance/target_pipeline/weekly.py",
+        "src/software_team_performance/target_pipeline/targets.py",
+        "src/software_team_performance/target_pipeline/comparison.py",
+        "src/software_team_performance/target_pipeline/sensitivity.py",
+        "src/software_team_performance/target_pipeline/assertions.py",
+        "tests/target_pipeline/conftest.py"
+      ],
+      "write_scope": [
+        "src/software_team_performance/target_pipeline/report.py",
+        "src/software_team_performance/target_pipeline/io.py",
+        "src/software_team_performance/target_pipeline/pipeline.py",
+        "scripts/run_target_pipeline.py",
+        "tests/target_pipeline/test_pipeline_e2e.py"
+      ],
+      "gate": "uv run pytest tests/target_pipeline -q"
+    }
+  ]
+}
