@@ -8,6 +8,7 @@ from typing import Any
 
 import polars as pl
 
+from software_team_performance.target_pipeline.comparison import compute_series_diagnostics
 from software_team_performance.target_pipeline.config import PipelineConfig, TpsWeights
 from software_team_performance.target_pipeline.contracts import (
     ATOMIC_SIGNALS,
@@ -15,7 +16,12 @@ from software_team_performance.target_pipeline.contracts import (
     validate_columns,
 )
 from software_team_performance.target_pipeline.signals import count_weekly_signals
-from software_team_performance.target_pipeline.targets import compute_components
+from software_team_performance.target_pipeline.targets import (
+    build_targets_shrinkage,
+    compute_causal_eb_priors,
+    compute_components,
+    compute_components_shrinkage,
+)
 
 
 def compute_spearman_rho(s1: pl.Series, s2: pl.Series) -> float | None:
@@ -697,3 +703,374 @@ def run_sensitivity_suite(
         "S4_k_min_denom_sensitivity": s4_results,
         "S5_weights_sensitivity": s5_dict,
     }
+
+
+def evaluate_shrinkage_comparison(
+    repo_week_signals: pl.DataFrame,
+    global_week_signals: pl.DataFrame,
+    repo_week_targets_orig: pl.DataFrame,
+    global_week_targets_orig: pl.DataFrame,
+    cfg: PipelineConfig = PipelineConfig(),
+    m_prior_grid: tuple[float, ...] = (1.0, 3.0, 5.0, 10.0),
+) -> dict[str, Any]:
+    """Execute systematic comparative evaluation between hard threshold (k=3) and EB shrinkage.
+
+    Evaluates across four key dimensions:
+    1. Coverage recovery (retained rows, percentage, active repositories).
+    2. Rank concordance on overlapping subset (Spearman rho, Pearson r, MAD, Jaccard).
+    3. Variance reduction & boundary collapse in small-denominator boundary subsets.
+    4. Time series stationarity & orthogonality against target_pr_merged_next_wk.
+    """
+    total_rows = repo_week_targets_orig.height
+    orig_valid_df = repo_week_targets_orig.filter(
+        pl.col("target_composite_tps_next_wk").is_not_null()
+    )
+    orig_non_null = orig_valid_df.height
+    orig_pct = float(orig_non_null / max(total_rows, 1) * 100.0)
+    orig_repos = set(orig_valid_df["repo_key"].unique().to_list())
+
+    # Build configurations to evaluate
+    configs: list[dict[str, Any]] = []
+    for m in m_prior_grid:
+        configs.append(
+            {
+                "key": f"shrinkage_m_{m}",
+                "name": f"EB Shrinkage (M={m}, pr_or_review_active)",
+                "prior_mode": "fixed",
+                "m_prior": float(m),
+                "activity_gate": "pr_or_review_active",
+            }
+        )
+    configs.append(
+        {
+            "key": "shrinkage_mom",
+            "name": "EB Shrinkage (Method-of-Moments, pr_or_review_active)",
+            "prior_mode": "mom",
+            "m_prior": 3.0,
+            "activity_gate": "pr_or_review_active",
+        }
+    )
+    configs.append(
+        {
+            "key": "shrinkage_strict_k3",
+            "name": "EB Shrinkage (M=3.0, strict_k3)",
+            "prior_mode": "fixed",
+            "m_prior": 3.0,
+            "activity_gate": "strict_k3",
+        }
+    )
+    configs.append(
+        {
+            "key": "shrinkage_any_activity",
+            "name": "EB Shrinkage (M=3.0, any_activity)",
+            "prior_mode": "fixed",
+            "m_prior": 3.0,
+            "activity_gate": "any_activity",
+        }
+    )
+    configs.append(
+        {
+            "key": "shrinkage_dense_none",
+            "name": "EB Shrinkage (M=3.0, 100% Dense / No Gate)",
+            "prior_mode": "fixed",
+            "m_prior": 3.0,
+            "activity_gate": "none",
+        }
+    )
+
+    coverage_recovery: dict[str, Any] = {
+        "original_k3": {
+            "name": "Original Hard Masking (k=3)",
+            "total_rows": total_rows,
+            "non_null_rows": orig_non_null,
+            "non_null_pct": orig_pct,
+            "active_repos": len(orig_repos),
+            "recovered_repos_count": 0,
+        }
+    }
+
+    concordance_on_overlap: dict[str, Any] = {}
+    stationarity_and_orthogonality: dict[str, Any] = {}
+
+    # Diagnostics for original baseline
+    g_orig_complete = global_week_targets_orig.filter(
+        pl.col("coverage_status") == "complete"
+    )
+    g_orig_diag = compute_series_diagnostics(
+        g_orig_complete, "target_composite_tps_next_wk", cfg=cfg
+    )
+    g_orig_paired = g_orig_complete.filter(
+        pl.col("target_composite_tps_next_wk").is_not_null()
+        & pl.col("target_pr_merged_next_wk").is_not_null()
+    )
+    g_orig_r = (
+        float(
+            g_orig_paired.select(
+                pl.corr("target_composite_tps_next_wk", "target_pr_merged_next_wk")
+            )[0, 0]
+        )
+        if g_orig_paired.height > 1
+        else None
+    )
+    g_orig_rho = (
+        compute_spearman_rho(
+            g_orig_paired["target_composite_tps_next_wk"],
+            g_orig_paired["target_pr_merged_next_wk"].cast(pl.Float64),
+        )
+        if g_orig_paired.height > 1
+        else None
+    )
+
+    stationarity_and_orthogonality["original_k3"] = {
+        "mean": g_orig_diag.get("mean"),
+        "std": g_orig_diag.get("std"),
+        "drift_ratio": g_orig_diag.get("drift_ratio"),
+        "lag_1_acf": g_orig_diag.get("acf", {}).get("lag_1"),
+        "lag_2_acf": g_orig_diag.get("acf", {}).get("lag_2"),
+        "lag_4_acf": g_orig_diag.get("acf", {}).get("lag_4"),
+        "pearson_r_with_merged": g_orig_r,
+        "spearman_rho_with_merged": g_orig_rho,
+    }
+
+    # Signal lookup for t+1 issue activity
+    t1_signals = repo_week_signals.select(
+        pl.col("repo_key").alias("_lk"),
+        pl.col("week_start_date").alias("_lw"),
+        pl.col("issue_closed").alias("_next_issue_closed"),
+    )
+
+    for c in configs:
+        k = c["key"]
+        cand_repo, cand_glob = build_targets_shrinkage(
+            repo_week_signals,
+            global_week_signals,
+            cfg=cfg,
+            prior_mode=c["prior_mode"],
+            m_prior=c["m_prior"],
+            activity_gate=c["activity_gate"],
+        )
+
+        cand_valid = cand_repo.filter(
+            pl.col("target_composite_tps_next_wk").is_not_null()
+        )
+        cand_non_null = cand_valid.height
+        cand_pct = float(cand_non_null / max(total_rows, 1) * 100.0)
+        cand_repos = set(cand_valid["repo_key"].unique().to_list())
+        recovered_repos = cand_repos - orig_repos
+
+        # Count active repo-weeks where target week issue_closed == 0
+        cand_with_t1 = cand_valid.join(
+            t1_signals,
+            left_on=["repo_key", "next_week_start_date"],
+            right_on=["_lk", "_lw"],
+            how="left",
+        )
+        no_issue_weeks = cand_with_t1.filter(
+            pl.col("_next_issue_closed") == 0
+        ).height
+
+        coverage_recovery[k] = {
+            "name": c["name"],
+            "total_rows": total_rows,
+            "non_null_rows": cand_non_null,
+            "non_null_pct": cand_pct,
+            "active_repos": len(cand_repos),
+            "recovered_repos_count": len(recovered_repos),
+            "coverage_gain_rows": cand_non_null - orig_non_null,
+            "no_issue_active_repo_weeks": no_issue_weeks,
+        }
+
+        # Overlapping concordance
+        paired = repo_week_targets_orig.select(
+            ["repo_key", "week_start_date", "target_composite_tps_next_wk"]
+        ).join(
+            cand_repo.select(
+                [
+                    "repo_key",
+                    "week_start_date",
+                    pl.col("target_composite_tps_next_wk").alias("cand_tps"),
+                ]
+            ),
+            on=["repo_key", "week_start_date"],
+            how="inner",
+        ).filter(
+            pl.col("target_composite_tps_next_wk").is_not_null()
+            & pl.col("cand_tps").is_not_null()
+        )
+
+        if paired.height > 1:
+            p_r = float(
+                paired.select(
+                    pl.corr("target_composite_tps_next_wk", "cand_tps")
+                )[0, 0]
+            )
+            p_rho = compute_spearman_rho(
+                paired["target_composite_tps_next_wk"], paired["cand_tps"]
+            )
+            p_mad = float(
+                (paired["target_composite_tps_next_wk"] - paired["cand_tps"])
+                .abs()
+                .mean()
+            )
+            top10_j = compute_jaccard_overlap(
+                paired["target_composite_tps_next_wk"],
+                paired["cand_tps"],
+                0.90,
+                upper=True,
+            )
+            bot10_j = compute_jaccard_overlap(
+                paired["target_composite_tps_next_wk"],
+                paired["cand_tps"],
+                0.10,
+                upper=False,
+            )
+        else:
+            p_r = p_rho = p_mad = top10_j = bot10_j = None
+
+        concordance_on_overlap[k] = {
+            "overlap_count": paired.height,
+            "pearson_r": p_r,
+            "spearman_rho": p_rho,
+            "mad": p_mad,
+            "top10_jaccard": top10_j,
+            "bottom10_jaccard": bot10_j,
+        }
+
+        # Global time series diagnostics
+        g_cand_complete = cand_glob.filter(
+            pl.col("coverage_status") == "complete"
+        )
+        g_cand_diag = compute_series_diagnostics(
+            g_cand_complete, "target_composite_tps_next_wk", cfg=cfg
+        )
+        g_cand_paired = g_cand_complete.filter(
+            pl.col("target_composite_tps_next_wk").is_not_null()
+            & pl.col("target_pr_merged_next_wk").is_not_null()
+        )
+        cand_g_r = (
+            float(
+                g_cand_paired.select(
+                    pl.corr(
+                        "target_composite_tps_next_wk",
+                        "target_pr_merged_next_wk",
+                    )
+                )[0, 0]
+            )
+            if g_cand_paired.height > 1
+            else None
+        )
+        cand_g_rho = (
+            compute_spearman_rho(
+                g_cand_paired["target_composite_tps_next_wk"],
+                g_cand_paired["target_pr_merged_next_wk"].cast(pl.Float64),
+            )
+            if g_cand_paired.height > 1
+            else None
+        )
+
+        stationarity_and_orthogonality[k] = {
+            "mean": g_cand_diag.get("mean"),
+            "std": g_cand_diag.get("std"),
+            "drift_ratio": g_cand_diag.get("drift_ratio"),
+            "lag_1_acf": g_cand_diag.get("acf", {}).get("lag_1"),
+            "lag_2_acf": g_cand_diag.get("acf", {}).get("lag_2"),
+            "lag_4_acf": g_cand_diag.get("acf", {}).get("lag_4"),
+            "pearson_r_with_merged": cand_g_r,
+            "spearman_rho_with_merged": cand_g_rho,
+        }
+
+    # 3. Variance reduction in small-denominator boundary subsets
+    sub_reop = repo_week_signals.filter(
+        (pl.col("issue_closed") >= 1) & (pl.col("issue_closed") <= 5)
+    )
+    raw_reop = (
+        pl.min_horizontal("issue_reopened", "issue_closed").cast(pl.Float64)
+        / pl.col("issue_closed").cast(pl.Float64)
+    )
+    shrunk_reop = (
+        pl.min_horizontal("issue_reopened", "issue_closed").cast(pl.Float64)
+        + 3.0 * 0.0522
+    ) / (pl.col("issue_closed").cast(pl.Float64) + 3.0)
+
+    comp_reop = sub_reop.select(raw_reop.alias("raw"), shrunk_reop.alias("shrunk"))
+    reop_raw_std = float(comp_reop["raw"].std())
+    reop_shrunk_std = float(comp_reop["shrunk"].std())
+    reop_raw_collapse = float(
+        ((comp_reop["raw"] == 0.0) | (comp_reop["raw"] == 1.0)).mean() * 100.0
+    )
+    reop_shrunk_collapse = float(
+        ((comp_reop["shrunk"] == 0.0) | (comp_reop["shrunk"] == 1.0)).mean()
+        * 100.0
+    )
+
+    sub_rej = repo_week_signals.filter(
+        (pl.col("review_events") >= 1) & (pl.col("review_events") <= 5)
+    )
+    raw_rej = (
+        pl.col("review_changes_requested").cast(pl.Float64)
+        / pl.col("review_events").cast(pl.Float64)
+    )
+    shrunk_rej = (
+        pl.col("review_changes_requested").cast(pl.Float64) + 3.0 * 0.0409
+    ) / (pl.col("review_events").cast(pl.Float64) + 3.0)
+
+    comp_rej = sub_rej.select(raw_rej.alias("raw"), shrunk_rej.alias("shrunk"))
+    rej_raw_std = float(comp_rej["raw"].std())
+    rej_shrunk_std = float(comp_rej["shrunk"].std())
+    rej_raw_collapse = float(
+        ((comp_rej["raw"] == 0.0) | (comp_rej["raw"] == 1.0)).mean() * 100.0
+    )
+    rej_shrunk_collapse = float(
+        ((comp_rej["shrunk"] == 0.0) | (comp_rej["shrunk"] == 1.0)).mean()
+        * 100.0
+    )
+
+    variance_reduction = {
+        "issue_reopen_n_1_to_5": {
+            "sample_size": comp_reop.height,
+            "raw_std": reop_raw_std,
+            "shrunk_std": reop_shrunk_std,
+            "std_reduction_pct": float(
+                (reop_raw_std - reop_shrunk_std) / reop_raw_std * 100.0
+            ),
+            "raw_boundary_collapse_pct": reop_raw_collapse,
+            "shrunk_boundary_collapse_pct": reop_shrunk_collapse,
+        },
+        "review_rejection_n_1_to_5": {
+            "sample_size": comp_rej.height,
+            "raw_std": rej_raw_std,
+            "shrunk_std": rej_shrunk_std,
+            "std_reduction_pct": float(
+                (rej_raw_std - rej_shrunk_std) / rej_raw_std * 100.0
+            ),
+            "raw_boundary_collapse_pct": rej_raw_collapse,
+            "shrunk_boundary_collapse_pct": rej_shrunk_collapse,
+        },
+    }
+
+    # High-level summary
+    m3_cov = coverage_recovery.get("shrinkage_m_3.0", {})
+    m3_conc = concordance_on_overlap.get("shrinkage_m_3.0", {})
+    summary = {
+        "original_non_null_pct": orig_pct,
+        "original_active_repos": len(orig_repos),
+        "shrinkage_m3_non_null_pct": m3_cov.get("non_null_pct"),
+        "shrinkage_m3_active_repos": m3_cov.get("active_repos"),
+        "shrinkage_m3_recovered_repos": m3_cov.get("recovered_repos_count"),
+        "shrinkage_m3_spearman_rho_overlap": m3_conc.get("spearman_rho"),
+        "shrinkage_m3_mad_overlap": m3_conc.get("mad"),
+        "variance_reduction_reopen_std_pct": variance_reduction[
+            "issue_reopen_n_1_to_5"
+        ]["std_reduction_pct"],
+        "boundary_collapse_reopen_raw_pct": reop_raw_collapse,
+        "boundary_collapse_reopen_shrunk_pct": reop_shrunk_collapse,
+    }
+
+    return {
+        "summary": summary,
+        "coverage_recovery": coverage_recovery,
+        "concordance_on_overlap": concordance_on_overlap,
+        "variance_reduction": variance_reduction,
+        "stationarity_and_orthogonality": stationarity_and_orthogonality,
+    }
+

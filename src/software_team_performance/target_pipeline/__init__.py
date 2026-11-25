@@ -31,6 +31,13 @@ from software_team_performance.target_pipeline.contracts import (
     assert_exact_schema,
     validate_columns,
 )
+from software_team_performance.target_pipeline.targets import (
+    build_targets,
+    build_targets_shrinkage,
+    compute_causal_eb_priors,
+    compute_components,
+    compute_components_shrinkage,
+)
 
 __all__ = [
     "AUTOMATION_BODY_REGEX",
@@ -60,4 +67,9 @@ __all__ = [
     "PipelineContractError",
     "assert_exact_schema",
     "validate_columns",
+    "build_targets",
+    "build_targets_shrinkage",
+    "compute_causal_eb_priors",
+    "compute_components",
+    "compute_components_shrinkage",
 ]

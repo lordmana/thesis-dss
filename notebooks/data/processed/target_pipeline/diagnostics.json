@@ -1,0 +1,805 @@
+{
+  "meta": {
+    "spec_id": "STP-TARGET-001",
+    "polars_version": "2.1.0",
+    "config": {
+      "window_start": "2022-01-03",
+      "window_end": "2025-09-22",
+      "min_hours": 165,
+      "k_min_denom": 3,
+      "tau_fixed": 0.5,
+      "tau_hist_q": 0.6,
+      "m_min_hist": 200,
+      "dormant_exit_weeks": null,
+      "weights": {
+        "wq_cov": 0.6,
+        "wr_rej": 0.6,
+        "a_rework": 0.4,
+        "b_inflow": 0.2
+      },
+      "extra_bot_logins": [],
+      "rolling_window": 12,
+      "acf_lags": [
+        1,
+        2,
+        4
+      ],
+      "acf_min_pairs": 12,
+      "sensitivity_seed": 20251107,
+      "n_random_weights": 200,
+      "k_sensitivity_values": [
+        1,
+        3,
+        5
+      ],
+      "min_hours_report_values": [
+        168,
+        165,
+        156
+      ]
+    },
+    "dedup_mode": "approximate",
+    "coverage_assumed": true,
+    "row_counts": {
+      "raw_events": 22628754,
+      "cleaned_events": 22628754,
+      "signal_events": 9815733,
+      "repo_week_signals": 85255,
+      "global_week_signals": 195,
+      "repo_week_targets": 85255,
+      "global_week_targets": 195
+    },
+    "generated_at": "2026-11-09T21:42:12.538129+00:00"
+  },
+  "preflight": {
+    "alias_stats": [],
+    "excluded_stats": [],
+    "missing_in_window_aliases": []
+  },
+  "cleaning": {
+    "raw_events_count": 22628754,
+    "excluded_events_count": 0,
+    "alias_mapped_events_count": 0,
+    "merged_multi_name_repos_count": 0,
+    "created_at_sentinel_count": 0,
+    "merged_at_sentinel_count": 21444257,
+    "closed_at_sentinel_count": 19676230,
+    "created_at_parse_failed_count": 0,
+    "merged_at_parse_failed_count": 0,
+    "closed_at_parse_failed_count": 0,
+    "dropped_null_created_at_count": 0,
+    "date_mismatch_count": 0,
+    "year_week_mismatch_count": 0,
+    "merged_null_count": 0,
+    "merged_invalid_count": 0,
+    "cleaned_events_count": 22628754
+  },
+  "signals": {
+    "dedup_mode": "approximate",
+    "merged_missing_merged_at_count": 0,
+    "merged_week_differs_from_event_week_count": 0,
+    "pr_merged_conflict_count": 104,
+    "raw_valid_merge_events": 591359,
+    "unique_merged_prs": 591109,
+    "pr_merge_dedup_inflation_pct": 0.04229338413050723,
+    "review_comment_total_created": 2286256,
+    "review_comment_valid_count": 2033104,
+    "review_comment_invalid_pct": 11.072775752146741,
+    "total_signal_events": 9815733
+  },
+  "coverage": {
+    "complete_weeks": 195,
+    "incomplete_weeks": 0,
+    "total_weeks": 195,
+    "unobserved_weeks": 0,
+    "complete_weeks_168": 195,
+    "complete_weeks_165": 195,
+    "complete_weeks_156": 195
+  },
+  "bot": {
+    "actor_bot_level_counts": [
+      {
+        "actor_bot_level": "none",
+        "count": 17418982
+      },
+      {
+        "actor_bot_level": "missing",
+        "count": 1
+      },
+      {
+        "actor_bot_level": "suspected",
+        "count": 1323385
+      },
+      {
+        "actor_bot_level": "confirmed",
+        "count": 3886386
+      }
+    ],
+    "creator_bot_level_counts": [
+      {
+        "creator_bot_level": "missing",
+        "count": 5819006
+      },
+      {
+        "creator_bot_level": "none",
+        "count": 13044246
+      },
+      {
+        "creator_bot_level": "confirmed",
+        "count": 2672385
+      },
+      {
+        "creator_bot_level": "suspected",
+        "count": 1093117
+      }
+    ],
+    "automation_branch_count": 761801,
+    "automation_template_count": 518496,
+    "valid_comments_count": 13474107
+  },
+  "distribution": {
+    "pr_opened": {
+      "zero_week_pct": 13.578089261626882,
+      "skew": 6.1283366281919776,
+      "p99": 181.0,
+      "median": 5.0,
+      "p99_over_median": 36.2
+    },
+    "pr_closed": {
+      "zero_week_pct": 16.59022931206381,
+      "skew": 5.8258762608152965,
+      "p99": 185.4600000000064,
+      "median": 5.0,
+      "p99_over_median": 37.09200000000128
+    },
+    "pr_merged": {
+      "zero_week_pct": 58.90798193654331,
+      "skew": 6.794820154096031,
+      "p99": 113.0,
+      "median": 0.0,
+      "p99_over_median": null,
+      "p99_over_median_null_reason": "median_is_zero"
+    },
+    "issue_opened": {
+      "zero_week_pct": 58.62412761714856,
+      "skew": 14.746247881104,
+      "p99": 101.0,
+      "median": 0.0,
+      "p99_over_median": null,
+      "p99_over_median_null_reason": "median_is_zero"
+    },
+    "issue_closed": {
+      "zero_week_pct": 62.09254589173655,
+      "skew": 30.28363237395226,
+      "p99": 99.0,
+      "median": 0.0,
+      "p99_over_median": null,
+      "p99_over_median_null_reason": "median_is_zero"
+    },
+    "issue_reopened": {
+      "zero_week_pct": 89.497390182394,
+      "skew": 23.866188177418852,
+      "p99": 6.0,
+      "median": 0.0,
+      "p99_over_median": null,
+      "p99_over_median_null_reason": "median_is_zero"
+    },
+    "review_events": {
+      "zero_week_pct": 27.13623834379215,
+      "skew": 5.968255649065809,
+      "p99": 461.0,
+      "median": 6.0,
+      "p99_over_median": 76.83333333333333
+    },
+    "review_changes_requested": {
+      "zero_week_pct": 72.3535276523371,
+      "skew": 12.768959097124036,
+      "p99": 23.0,
+      "median": 0.0,
+      "p99_over_median": null,
+      "p99_over_median_null_reason": "median_is_zero"
+    },
+    "review_comments_valid": {
+      "zero_week_pct": 47.78370770042813,
+      "skew": 6.405889577416795,
+      "p99": 376.0,
+      "median": 1.0,
+      "p99_over_median": 376.0
+    }
+  },
+  "global_target_comparison": {
+    "n_valid_weeks": 194,
+    "pearson_r": -0.04798505581386077,
+    "spearman_rho": -0.07771170801460242,
+    "target_pr_merged_series": {
+      "n_obs": 194,
+      "mean": 3022.494845360825,
+      "min": 0.0,
+      "max": 7540.0,
+      "std": 2873.8224626106285,
+      "drift_ratio": -0.9471647169223576,
+      "rolling_std": 2785.003849245959,
+      "acf": {
+        "lag_1": 0.97384502877871,
+        "lag_2": 0.9660732999955352,
+        "lag_4": 0.9457060786874748
+      }
+    },
+    "target_composite_tps_series": {
+      "n_obs": 194,
+      "mean": 0.7808228677074653,
+      "min": 0.7633273805098392,
+      "max": 0.7973996272178054,
+      "std": 0.005333282583898776,
+      "drift_ratio": 0.00041330173939005426,
+      "rolling_std": 0.0022834762979054846,
+      "acf": {
+        "lag_1": 0.28389927189000363,
+        "lag_2": 0.20617681634894808,
+        "lag_4": 0.12021179415615749
+      }
+    },
+    "target_pr_merged_per_repo_series": {
+      "n_obs": 194,
+      "mean": 6.969007622468596,
+      "min": 0.0,
+      "max": 17.136363636363637,
+      "std": 6.6243149231958505,
+      "drift_ratio": -0.9480831395855871,
+      "rolling_std": 6.414764777729234,
+      "acf": {
+        "lag_1": 0.9741918490525708,
+        "lag_2": 0.9664575499593329,
+        "lag_4": 0.9466694876823626
+      }
+    },
+    "per_repo_target_relations": {
+      "definition": "target_pr_merged_next_wk / eligible_repos_next_wk",
+      "vs_target_pr_merged": {
+        "n_valid_weeks": 194,
+        "pearson_r": 0.9999055999691373,
+        "spearman_rho": 0.9985552925827174
+      },
+      "vs_target_composite_tps": {
+        "n_valid_weeks": 194,
+        "pearson_r": -0.04619277647406129,
+        "spearman_rho": -0.07605550950765244
+      }
+    },
+    "divergence_case_count": 13
+  },
+  "repo_target_comparison": {
+    "valid_repo_count": 442,
+    "metrics": {
+      "target_non_null_pct": {
+        "p25": 0.0,
+        "median": 1.5384615384615385,
+        "p75": 31.794871794871792,
+        "valid_count": 442
+      },
+      "class_positive_rate": {
+        "p25": 0.9200724637681159,
+        "median": 0.9948320068372416,
+        "p75": 1.0,
+        "valid_count": 270
+      },
+      "pearson_r": {
+        "p25": -0.09550754531588107,
+        "median": 0.07418613777825808,
+        "p75": 0.2151427705905561,
+        "valid_count": 231
+      },
+      "spearman_rho": {
+        "p25": -0.12750109594430734,
+        "median": 0.037966995943235826,
+        "p75": 0.19992439851616525,
+        "valid_count": 230
+      },
+      "drift_ratio": {
+        "p25": -0.029636675461455438,
+        "median": -0.0037265701269749213,
+        "p75": 0.02821058392087951,
+        "valid_count": 219
+      },
+      "lag_1_acf": {
+        "p25": 0.025911394747762054,
+        "median": 0.09961329833353243,
+        "p75": 0.21842079086720279,
+        "valid_count": 135
+      },
+      "lag_2_acf": {
+        "p25": -0.016516872355959177,
+        "median": 0.08388071329925378,
+        "p75": 0.18087793579750383,
+        "valid_count": 132
+      },
+      "lag_4_acf": {
+        "p25": -0.018784878637090812,
+        "median": 0.05365954440398211,
+        "p75": 0.13745509090171526,
+        "valid_count": 131
+      }
+    },
+    "evaluation_protocol": {
+      "split_strategy": "temporal_split_by_week_start_date",
+      "cross_repo_generalization": "GroupKFold(groups=repo_key)",
+      "note": "Downstream model validation must strictly follow chronological splits on week_start_date. Cross-repo evaluation must group folds by repo_key."
+    }
+  },
+  "divergence_cases": [
+    {
+      "week_start_date": "2022-01-31",
+      "next_week_start_date": "2022-02-07",
+      "target_pr_merged_next_wk": 5892,
+      "target_composite_tps_next_wk": 0.7770166870374337,
+      "target_quality_norm_next_wk": 0.7611103532942299,
+      "target_rework_norm_next_wk": 0.044543945172753986,
+      "target_inflow_pressure_norm_next_wk": 0.0756459285514411
+    },
+    {
+      "week_start_date": "2022-09-05",
+      "next_week_start_date": "2022-09-12",
+      "target_pr_merged_next_wk": 5906,
+      "target_composite_tps_next_wk": 0.7764351129083147,
+      "target_quality_norm_next_wk": 0.7553580619702844,
+      "target_rework_norm_next_wk": 0.04665247605102296,
+      "target_inflow_pressure_norm_next_wk": 0.04770098460950196
+    },
+    {
+      "week_start_date": "2022-09-12",
+      "next_week_start_date": "2022-09-19",
+      "target_pr_merged_next_wk": 6087,
+      "target_composite_tps_next_wk": 0.7756151803328986,
+      "target_quality_norm_next_wk": 0.7552415102299093,
+      "target_rework_norm_next_wk": 0.0444651420108345,
+      "target_inflow_pressure_norm_next_wk": 0.05535262714245574
+    },
+    {
+      "week_start_date": "2022-10-31",
+      "next_week_start_date": "2022-11-07",
+      "target_pr_merged_next_wk": 5870,
+      "target_composite_tps_next_wk": 0.7730214021348724,
+      "target_quality_norm_next_wk": 0.7592812032033336,
+      "target_rework_norm_next_wk": 0.06019510260016589,
+      "target_inflow_pressure_norm_next_wk": 0.06686758334902995
+    },
+    {
+      "week_start_date": "2022-11-07",
+      "next_week_start_date": "2022-11-14",
+      "target_pr_merged_next_wk": 6118,
+      "target_composite_tps_next_wk": 0.7719290691437766,
+      "target_quality_norm_next_wk": 0.7518514588859416,
+      "target_rework_norm_next_wk": 0.05689298184657658,
+      "target_inflow_pressure_norm_next_wk": 0.04213273676360925
+    },
+    {
+      "week_start_date": "2023-02-13",
+      "next_week_start_date": "2023-02-20",
+      "target_pr_merged_next_wk": 6382,
+      "target_composite_tps_next_wk": 0.7770700010279749,
+      "target_quality_norm_next_wk": 0.7544041450777201,
+      "target_rework_norm_next_wk": 0.05266574420471823,
+      "target_inflow_pressure_norm_next_wk": 0.030138207757467676
+    },
+    {
+      "week_start_date": "2023-08-28",
+      "next_week_start_date": "2023-09-04",
+      "target_pr_merged_next_wk": 5981,
+      "target_composite_tps_next_wk": 0.7711867533650546,
+      "target_quality_norm_next_wk": 0.7535163996948894,
+      "target_rework_norm_next_wk": 0.049955254985116083,
+      "target_inflow_pressure_norm_next_wk": 0.06517727051966975
+    },
+    {
+      "week_start_date": "2023-09-11",
+      "next_week_start_date": "2023-09-18",
+      "target_pr_merged_next_wk": 6496,
+      "target_composite_tps_next_wk": 0.7746951098864945,
+      "target_quality_norm_next_wk": 0.7530875667783787,
+      "target_rework_norm_next_wk": 0.04125999674010482,
+      "target_inflow_pressure_norm_next_wk": 0.05512239347234814
+    },
+    {
+      "week_start_date": "2023-09-25",
+      "next_week_start_date": "2023-10-02",
+      "target_pr_merged_next_wk": 6061,
+      "target_composite_tps_next_wk": 0.7747057461372275,
+      "target_quality_norm_next_wk": 0.7511646945002605,
+      "target_rework_norm_next_wk": 0.051803141511310935,
+      "target_inflow_pressure_norm_next_wk": 0.029763613742941907
+    },
+    {
+      "week_start_date": "2023-10-02",
+      "next_week_start_date": "2023-10-09",
+      "target_pr_merged_next_wk": 6310,
+      "target_composite_tps_next_wk": 0.773207570777814,
+      "target_quality_norm_next_wk": 0.7544276765375855,
+      "target_rework_norm_next_wk": 0.04913914491682816,
+      "target_inflow_pressure_norm_next_wk": 0.058749096167751265
+    },
+    {
+      "week_start_date": "2023-10-16",
+      "next_week_start_date": "2023-10-23",
+      "target_pr_merged_next_wk": 7540,
+      "target_composite_tps_next_wk": 0.7723718052071409,
+      "target_quality_norm_next_wk": 0.7470845713920573,
+      "target_rework_norm_next_wk": 0.04431137182234227,
+      "target_inflow_pressure_norm_next_wk": 0.034983341266063776
+    },
+    {
+      "week_start_date": "2023-10-30",
+      "next_week_start_date": "2023-11-06",
+      "target_pr_merged_next_wk": 6409,
+      "target_composite_tps_next_wk": 0.7768069537457047,
+      "target_quality_norm_next_wk": 0.7475183365377769,
+      "target_rework_norm_next_wk": 0.048457719669212675,
+      "target_inflow_pressure_norm_next_wk": 0.004303892215568862
+    },
+    {
+      "week_start_date": "2023-11-06",
+      "next_week_start_date": "2023-11-13",
+      "target_pr_merged_next_wk": 6126,
+      "target_composite_tps_next_wk": 0.7730159182304288,
+      "target_quality_norm_next_wk": 0.7529722589167768,
+      "target_rework_norm_next_wk": 0.04320561462855252,
+      "target_inflow_pressure_norm_next_wk": 0.06170052671181339
+    }
+  ],
+  "sensitivity": {
+    "S1_pooled_normalization": {
+      "valid_origin_weeks_count": 194,
+      "spearman_rho": 0.8540725776063914,
+      "class_agreement": 0.9719364937388193
+    },
+    "S2_historical_threshold": {
+      "tau_summary": {
+        "min": 0.7671660859465739,
+        "median": 0.7682597963000892,
+        "max": 0.7767545029715199
+      },
+      "class_agreement": 0.4342016994633274,
+      "cohen_kappa": 0.06315729513040873,
+      "primary_positive_rate": 0.9504136851520573,
+      "hist_positive_rate": 0.38461538461538464
+    },
+    "S3_bot_review_inclusion": {
+      "spearman_rho": 0.9907589703164159,
+      "mad": 0.002989863944899375,
+      "class_agreement": 0.9961095981770689
+    },
+    "S4_k_min_denom_sensitivity": {
+      "k_1": {
+        "tps_non_null_pct": 34.04375109964225,
+        "spearman_rho": 1.0,
+        "global_tps_non_null_pct": 100.0,
+        "global_spearman_rho": 1.0
+      },
+      "k_3": {
+        "tps_non_null_pct": 21.228080464488887,
+        "spearman_rho": 1.0,
+        "global_tps_non_null_pct": 100.0,
+        "global_spearman_rho": 1.0
+      },
+      "k_5": {
+        "tps_non_null_pct": 15.89232303090728,
+        "spearman_rho": 1.0,
+        "global_tps_non_null_pct": 100.0,
+        "global_spearman_rho": 1.0
+      }
+    },
+    "S5_weights_sensitivity": {
+      "robust": false,
+      "most_sensitive_parameters": [
+        {
+          "parameter": "wq_cov",
+          "spearman_rho_range": 0.1314906282310797,
+          "min_spearman_rho": 0.8637006054438081,
+          "cohen_kappa_range": 0.8318228911675294
+        },
+        {
+          "parameter": "b_inflow",
+          "spearman_rho_range": 0.1279025666594965,
+          "min_spearman_rho": 0.8616487089789342,
+          "cohen_kappa_range": 0.5845855959490687
+        },
+        {
+          "parameter": "a_rework",
+          "spearman_rho_range": 0.024848098979823763,
+          "min_spearman_rho": 0.9736898205059921,
+          "cohen_kappa_range": 0.038228253846524396
+        },
+        {
+          "parameter": "wr_rej",
+          "spearman_rho_range": 0.023502059031445977,
+          "min_spearman_rho": 0.9753311800966439,
+          "cohen_kappa_range": 0.01988874818136488
+        }
+      ],
+      "baselines": {
+        "equal_weights": {
+          "spearman_rho": 0.9630201373259456,
+          "class_agreement": 0.9769910520758073,
+          "cohen_kappa": 0.7228578533620018,
+          "positive_rate": 0.9629856055132552,
+          "top10_jaccard": 0.8177710843373494,
+          "bottom10_jaccard": 0.6612828795569913
+        },
+        "quality_only": {
+          "spearman_rho": 0.534882333828212,
+          "class_agreement": 0.9814372255877286,
+          "cohen_kappa": 0.7739588338207603,
+          "positive_rate": 0.9639859945534375,
+          "top10_jaccard": 0.11385511651469098,
+          "bottom10_jaccard": 0.7492753623188406
+        },
+        "rework_only": {
+          "spearman_rho": 0.7841624452432989,
+          "class_agreement": 0.0788084254988051,
+          "cohen_kappa": -0.0008801439366139105,
+          "positive_rate": 0.03323514700161174,
+          "top10_jaccard": 0.3986013986013986,
+          "bottom10_jaccard": 0.29183018194791294
+        },
+        "inflow_only": {
+          "spearman_rho": 0.8415006487492211,
+          "class_agreement": 0.8797865836714278,
+          "cohen_kappa": 0.17853877223870152,
+          "positive_rate": 0.8926804868559995,
+          "top10_jaccard": 0.5985048372911169,
+          "bottom10_jaccard": 0.23245463882232112
+        }
+      },
+      "single_factor_grid": {
+        "wq_cov": [
+          {
+            "value": 0.1,
+            "spearman_rho": 0.9018182636722364,
+            "class_agreement": 0.518924026010115,
+            "cohen_kappa": 0.077157680357557,
+            "positive_rate": 0.4763519146334686,
+            "top10_jaccard": 0.6521340064249656,
+            "bottom10_jaccard": 0.3544018058690745
+          },
+          {
+            "value": 0.3,
+            "spearman_rho": 0.9644658534844941,
+            "class_agreement": 0.8466070138387151,
+            "cohen_kappa": 0.3330211316856667,
+            "positive_rate": 0.7998110376257433,
+            "top10_jaccard": 0.7634671890303624,
+            "bottom10_jaccard": 0.5006252605252188
+          },
+          {
+            "value": 0.5,
+            "spearman_rho": 0.9951912336748878,
+            "class_agreement": 0.9839381981881843,
+            "cohen_kappa": 0.8516910870255735,
+            "positive_rate": 0.934919135219252,
+            "top10_jaccard": 0.9067796610169492,
+            "bottom10_jaccard": 0.8818609513852588
+          },
+          {
+            "value": 0.7,
+            "spearman_rho": 0.9924738658826678,
+            "class_agreement": 0.9919968876785417,
+            "cohen_kappa": 0.9089805715250864,
+            "positive_rate": 0.9575390429611516,
+            "top10_jaccard": 0.8508997429305912,
+            "bottom10_jaccard": 0.9027484143763214
+          },
+          {
+            "value": 0.9,
+            "spearman_rho": 0.8637006054438081,
+            "class_agreement": 0.9826043461346079,
+            "cohen_kappa": 0.7830129602909882,
+            "positive_rate": 0.966153504140499,
+            "top10_jaccard": 0.49130074565037285,
+            "bottom10_jaccard": 0.7937219730941704
+          }
+        ],
+        "wr_rej": [
+          {
+            "value": 0.1,
+            "spearman_rho": 0.9753311800966439,
+            "class_agreement": 0.9977213360751404,
+            "cohen_kappa": 0.9759850114214864,
+            "positive_rate": 0.9498138164841883,
+            "top10_jaccard": 0.7501215362177929,
+            "bottom10_jaccard": 0.9047619047619048
+          },
+          {
+            "value": 0.3,
+            "spearman_rho": 0.9903346419077931,
+            "class_agreement": 0.9987773022842217,
+            "cohen_kappa": 0.9870798299305255,
+            "positive_rate": 0.9500917023286833,
+            "top10_jaccard": 0.8404907975460123,
+            "bottom10_jaccard": 0.9501625135427952
+          },
+          {
+            "value": 0.5,
+            "spearman_rho": 0.9988332391280899,
+            "class_agreement": 0.9996109598177069,
+            "cohen_kappa": 0.9958737596028513,
+            "positive_rate": 0.9504807425109765,
+            "top10_jaccard": 0.9427954668105775,
+            "bottom10_jaccard": 0.9867549668874173
+          },
+          {
+            "value": 0.7,
+            "spearman_rho": 0.9987409721635931,
+            "class_agreement": 0.9994998054799088,
+            "cohen_kappa": 0.9947060756736592,
+            "positive_rate": 0.9502584338353804,
+            "top10_jaccard": 0.93756727664155,
+            "bottom10_jaccard": 0.978021978021978
+          },
+          {
+            "value": 0.9,
+            "spearman_rho": 0.9881063876701938,
+            "class_agreement": 0.9987217251153226,
+            "cohen_kappa": 0.9864854013145679,
+            "positive_rate": 0.9501472794975824,
+            "top10_jaccard": 0.8063221274460612,
+            "bottom10_jaccard": 0.9512195121951219
+          }
+        ],
+        "a_rework": [
+          {
+            "value": 0.1,
+            "spearman_rho": 0.9820931927535201,
+            "class_agreement": 0.9983882621019285,
+            "cohen_kappa": 0.9826663176878292,
+            "positive_rate": 0.9519257489023509,
+            "top10_jaccard": 0.7458777885548011,
+            "bottom10_jaccard": 0.938610662358643
+          },
+          {
+            "value": 0.3,
+            "spearman_rho": 0.9982847488846446,
+            "class_agreement": 0.9992774968043128,
+            "cohen_kappa": 0.9922960830399572,
+            "positive_rate": 0.9510365141999666,
+            "top10_jaccard": 0.9241047568145376,
+            "bottom10_jaccard": 0.9726027397260274
+          },
+          {
+            "value": 0.5,
+            "spearman_rho": 0.9985379194858158,
+            "class_agreement": 0.9994442283110099,
+            "cohen_kappa": 0.9941457739698073,
+            "positive_rate": 0.9497582393152892,
+            "top10_jaccard": 0.9170653907496013,
+            "bottom10_jaccard": 0.9715224534501643
+          },
+          {
+            "value": 0.7,
+            "spearman_rho": 0.9888621765323781,
+            "class_agreement": 0.9979992219196354,
+            "cohen_kappa": 0.9792097878342267,
+            "positive_rate": 0.9483132329239149,
+            "top10_jaccard": 0.8045112781954887,
+            "bottom10_jaccard": 0.9251336898395722
+          },
+          {
+            "value": 0.9,
+            "spearman_rho": 0.9736898205059921,
+            "class_agreement": 0.9956649808258767,
+            "cohen_kappa": 0.9559175201232829,
+            "positive_rate": 0.9459789918301562,
+            "top10_jaccard": 0.7324350336862367,
+            "bottom10_jaccard": 0.858544140423335
+          }
+        ],
+        "b_inflow": [
+          {
+            "value": 0.1,
+            "spearman_rho": 0.9807711715636994,
+            "class_agreement": 0.9892180292335908,
+            "cohen_kappa": 0.8963720623914255,
+            "positive_rate": 0.9396431945756684,
+            "top10_jaccard": 0.8163471241170535,
+            "bottom10_jaccard": 0.9093319194061505
+          },
+          {
+            "value": 0.3,
+            "spearman_rho": 0.9895512756384307,
+            "class_agreement": 0.9920524648474407,
+            "cohen_kappa": 0.9093546432089219,
+            "positive_rate": 0.9578169288056466,
+            "top10_jaccard": 0.8828451882845189,
+            "bottom10_jaccard": 0.8967334035827187
+          },
+          {
+            "value": 0.5,
+            "spearman_rho": 0.9444926496180662,
+            "class_agreement": 0.9774912465958984,
+            "cohen_kappa": 0.7033028884012945,
+            "positive_rate": 0.9709331406658145,
+            "top10_jaccard": 0.8,
+            "bottom10_jaccard": 0.7242699856390618
+          },
+          {
+            "value": 0.7,
+            "spearman_rho": 0.8996301496453872,
+            "class_agreement": 0.9652642694381148,
+            "cohen_kappa": 0.4749252084319011,
+            "positive_rate": 0.9817151114322237,
+            "top10_jaccard": 0.7595307917888563,
+            "bottom10_jaccard": 0.5761821366024519
+          },
+          {
+            "value": 0.9,
+            "spearman_rho": 0.8616487089789342,
+            "class_agreement": 0.9583727004946369,
+            "cohen_kappa": 0.32476904725985317,
+            "positive_rate": 0.9867170566331351,
+            "top10_jaccard": 0.7374517374517374,
+            "bottom10_jaccard": 0.48087206910736324
+          }
+        ]
+      },
+      "joint_random_summary": {
+        "spearman_rho": {
+          "p5": 0.6927548285529388,
+          "p50": 0.8941257693315873,
+          "p95": 0.9765313459570546
+        },
+        "class_agreement": {
+          "p5": 0.5497387873061746,
+          "p50": 0.9592897237814706,
+          "p95": 0.9872478185961207
+        },
+        "cohen_kappa": {
+          "p5": 0.0872414787569457,
+          "p50": 0.4430384193760016,
+          "p95": 0.8680131137989361
+        },
+        "top10_jaccard": {
+          "p5": 0.30880653018234483,
+          "p50": 0.6532742802910472,
+          "p95": 0.8284111167197249
+        },
+        "bottom10_jaccard": {
+          "p5": 0.32936985037565575,
+          "p50": 0.5523944276396274,
+          "p95": 0.8340211817657776
+        }
+      }
+    }
+  },
+  "assertions": {
+    "A1": {
+      "status": "PASS",
+      "detail": "Exact schemas verified with zero extra/missing/out-of-order columns."
+    },
+    "A2": {
+      "status": "PASS",
+      "detail": "Keys are strictly unique and sorted."
+    },
+    "A3": {
+      "status": "PASS",
+      "detail": "All dates aligned to Monday and next_week step is exactly 7 days."
+    },
+    "A4": {
+      "status": "PASS",
+      "detail": "Incomplete weeks completely isolated from repo-week and nulled in global-week."
+    },
+    "A5": {
+      "status": "PASS",
+      "detail": "Missing next-week targets strictly set to null."
+    },
+    "A6": {
+      "status": "PASS",
+      "detail": "All continuous targets bounded in [0.0, 1.0]; class values in {0, 1}."
+    },
+    "A7": {
+      "status": "PASS",
+      "detail": "Small denominator masking is consistent with component definitions."
+    },
+    "A8": {
+      "status": "PASS",
+      "detail": "Causal non-leakage invariant verified under future signal perturbation."
+    }
+  }
+}

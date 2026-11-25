@@ -1,0 +1,280 @@
+{
+  "summary": {
+    "original_non_null_pct": 21.104920532520087,
+    "original_active_repos": 270,
+    "shrinkage_m3_non_null_pct": 78.70740719019412,
+    "shrinkage_m3_active_repos": 442,
+    "shrinkage_m3_recovered_repos": 172,
+    "shrinkage_m3_spearman_rho_overlap": 0.9883093368870913,
+    "shrinkage_m3_mad_overlap": 0.012112878006257223,
+    "variance_reduction_reopen_std_pct": 63.85504372427426,
+    "boundary_collapse_reopen_raw_pct": 92.13585471688006,
+    "boundary_collapse_reopen_shrunk_pct": 0.0
+  },
+  "coverage_recovery": {
+    "original_k3": {
+      "name": "Original Hard Masking (k=3)",
+      "total_rows": 85255,
+      "non_null_rows": 17993,
+      "non_null_pct": 21.104920532520087,
+      "active_repos": 270,
+      "recovered_repos_count": 0
+    },
+    "shrinkage_m_1.0": {
+      "name": "EB Shrinkage (M=1.0, pr_or_review_active)",
+      "total_rows": 85255,
+      "non_null_rows": 67102,
+      "non_null_pct": 78.70740719019412,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 49109,
+      "no_issue_active_repo_weeks": 36975
+    },
+    "shrinkage_m_3.0": {
+      "name": "EB Shrinkage (M=3.0, pr_or_review_active)",
+      "total_rows": 85255,
+      "non_null_rows": 67102,
+      "non_null_pct": 78.70740719019412,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 49109,
+      "no_issue_active_repo_weeks": 36975
+    },
+    "shrinkage_m_5.0": {
+      "name": "EB Shrinkage (M=5.0, pr_or_review_active)",
+      "total_rows": 85255,
+      "non_null_rows": 67102,
+      "non_null_pct": 78.70740719019412,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 49109,
+      "no_issue_active_repo_weeks": 36975
+    },
+    "shrinkage_m_10.0": {
+      "name": "EB Shrinkage (M=10.0, pr_or_review_active)",
+      "total_rows": 85255,
+      "non_null_rows": 67102,
+      "non_null_pct": 78.70740719019412,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 49109,
+      "no_issue_active_repo_weeks": 36975
+    },
+    "shrinkage_mom": {
+      "name": "EB Shrinkage (Method-of-Moments, pr_or_review_active)",
+      "total_rows": 85255,
+      "non_null_rows": 67102,
+      "non_null_pct": 78.70740719019412,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 49109,
+      "no_issue_active_repo_weeks": 36975
+    },
+    "shrinkage_strict_k3": {
+      "name": "EB Shrinkage (M=3.0, strict_k3)",
+      "total_rows": 85255,
+      "non_null_rows": 17993,
+      "non_null_pct": 21.104920532520087,
+      "active_repos": 270,
+      "recovered_repos_count": 0,
+      "coverage_gain_rows": 0,
+      "no_issue_active_repo_weeks": 0
+    },
+    "shrinkage_any_activity": {
+      "name": "EB Shrinkage (M=3.0, any_activity)",
+      "total_rows": 85255,
+      "non_null_rows": 72369,
+      "non_null_pct": 84.88534396809571,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 54376,
+      "no_issue_active_repo_weeks": 40677
+    },
+    "shrinkage_dense_none": {
+      "name": "EB Shrinkage (M=3.0, 100% Dense / No Gate)",
+      "total_rows": 85255,
+      "non_null_rows": 84813,
+      "non_null_pct": 99.481555333998,
+      "active_repos": 442,
+      "recovered_repos_count": 172,
+      "coverage_gain_rows": 66820,
+      "no_issue_active_repo_weeks": 52679
+    }
+  },
+  "concordance_on_overlap": {
+    "shrinkage_m_1.0": {
+      "overlap_count": 17993,
+      "pearson_r": 0.997645249427623,
+      "spearman_rho": 0.9977260765436126,
+      "mad": 0.00515362376091368,
+      "top10_jaccard": 0.8528049408131755,
+      "bottom10_jaccard": 0.9586507072905331
+    },
+    "shrinkage_m_3.0": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9886941066096752,
+      "spearman_rho": 0.9883093368870913,
+      "mad": 0.012112878006257223,
+      "top10_jaccard": 0.6853932584269663,
+      "bottom10_jaccard": 0.8798955613577023
+    },
+    "shrinkage_m_5.0": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9792527932183306,
+      "spearman_rho": 0.9786699218159578,
+      "mad": 0.0169758983624343,
+      "top10_jaccard": 0.5901060070671378,
+      "bottom10_jaccard": 0.8566271273852502
+    },
+    "shrinkage_m_10.0": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9578760607090305,
+      "spearman_rho": 0.959590802513956,
+      "mad": 0.025104753163626214,
+      "top10_jaccard": 0.4634146341463415,
+      "bottom10_jaccard": 0.7937219730941704
+    },
+    "shrinkage_mom": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9925778811569097,
+      "spearman_rho": 0.9943558894631416,
+      "mad": 0.00866122682361042,
+      "top10_jaccard": 0.7928286852589641,
+      "bottom10_jaccard": 0.9057702488088936
+    },
+    "shrinkage_strict_k3": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9886941066096752,
+      "spearman_rho": 0.9883093368870913,
+      "mad": 0.012112878006257223,
+      "top10_jaccard": 0.6853932584269663,
+      "bottom10_jaccard": 0.8798955613577023
+    },
+    "shrinkage_any_activity": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9886941066096752,
+      "spearman_rho": 0.9883093368870913,
+      "mad": 0.012112878006257223,
+      "top10_jaccard": 0.6853932584269663,
+      "bottom10_jaccard": 0.8798955613577023
+    },
+    "shrinkage_dense_none": {
+      "overlap_count": 17993,
+      "pearson_r": 0.9886941066096752,
+      "spearman_rho": 0.9883093368870913,
+      "mad": 0.012112878006257223,
+      "top10_jaccard": 0.6853932584269663,
+      "bottom10_jaccard": 0.8798955613577023
+    }
+  },
+  "variance_reduction": {
+    "issue_reopen_n_1_to_5": {
+      "sample_size": 18667,
+      "raw_std": 0.17753043321410258,
+      "shrunk_std": 0.06416829746134387,
+      "std_reduction_pct": 63.85504372427426,
+      "raw_boundary_collapse_pct": 92.13585471688006,
+      "shrunk_boundary_collapse_pct": 0.0
+    },
+    "review_rejection_n_1_to_5": {
+      "sample_size": 19379,
+      "raw_std": 0.1419776185760156,
+      "shrunk_std": 0.05836293433444425,
+      "std_reduction_pct": 58.892862889374065,
+      "raw_boundary_collapse_pct": 93.47747561793695,
+      "shrunk_boundary_collapse_pct": 0.0
+    }
+  },
+  "stationarity_and_orthogonality": {
+    "original_k3": {
+      "mean": 0.7808228677074653,
+      "std": 0.005333282583898776,
+      "drift_ratio": 0.00041330173939005426,
+      "lag_1_acf": 0.28389927189000363,
+      "lag_2_acf": 0.20617681634894808,
+      "lag_4_acf": 0.12021179415615749,
+      "pearson_r_with_merged": -0.04798505581385562,
+      "spearman_rho_with_merged": -0.0777117080146024
+    },
+    "shrinkage_m_1.0": {
+      "mean": 0.7808138709798945,
+      "std": 0.005332649462921449,
+      "drift_ratio": 0.00041282366267764983,
+      "lag_1_acf": 0.28380121737638897,
+      "lag_2_acf": 0.2060504063835222,
+      "lag_4_acf": 0.1202326727995838,
+      "pearson_r_with_merged": -0.04793056589837263,
+      "spearman_rho_with_merged": -0.07741634809002616
+    },
+    "shrinkage_m_3.0": {
+      "mean": 0.7807958855318597,
+      "std": 0.005331387003352066,
+      "drift_ratio": 0.0004118689870678093,
+      "lag_1_acf": 0.2836057409107972,
+      "lag_2_acf": 0.20579802966692506,
+      "lag_4_acf": 0.12027455813611784,
+      "pearson_r_with_merged": -0.04782166930126093,
+      "spearman_rho_with_merged": -0.0770958695794889
+    },
+    "shrinkage_m_5.0": {
+      "mean": 0.7807779107508686,
+      "std": 0.0053301295709628745,
+      "drift_ratio": 0.00041091627746875993,
+      "lag_1_acf": 0.2834111069430235,
+      "lag_2_acf": 0.20554624407296987,
+      "lag_4_acf": 0.12031661419754837,
+      "pearson_r_with_merged": -0.04771288374954488,
+      "spearman_rho_with_merged": -0.07707161715166445
+    },
+    "shrinkage_m_10.0": {
+      "mean": 0.7807330203952194,
+      "std": 0.0053270078585351,
+      "drift_ratio": 0.0004085430702327953,
+      "lag_1_acf": 0.28292820067525487,
+      "lag_2_acf": 0.20491936751096432,
+      "lag_4_acf": 0.120422501169872,
+      "pearson_r_with_merged": -0.047441406212912735,
+      "spearman_rho_with_merged": -0.07663507345082464
+    },
+    "shrinkage_mom": {
+      "mean": 0.780813537604347,
+      "std": 0.0053318063880153695,
+      "drift_ratio": 0.00041250302477386643,
+      "lag_1_acf": 0.28376668260637117,
+      "lag_2_acf": 0.20603828751646752,
+      "lag_4_acf": 0.12023158802733619,
+      "pearson_r_with_merged": -0.0479150543041227,
+      "spearman_rho_with_merged": -0.07736437860183093
+    },
+    "shrinkage_strict_k3": {
+      "mean": 0.7807958855318597,
+      "std": 0.005331387003352066,
+      "drift_ratio": 0.0004118689870678093,
+      "lag_1_acf": 0.2836057409107972,
+      "lag_2_acf": 0.20579802966692506,
+      "lag_4_acf": 0.12027455813611784,
+      "pearson_r_with_merged": -0.04782166930126093,
+      "spearman_rho_with_merged": -0.0770958695794889
+    },
+    "shrinkage_any_activity": {
+      "mean": 0.7807958855318597,
+      "std": 0.005331387003352066,
+      "drift_ratio": 0.0004118689870678093,
+      "lag_1_acf": 0.2836057409107972,
+      "lag_2_acf": 0.20579802966692506,
+      "lag_4_acf": 0.12027455813611784,
+      "pearson_r_with_merged": -0.04782166930126093,
+      "spearman_rho_with_merged": -0.0770958695794889
+    },
+    "shrinkage_dense_none": {
+      "mean": 0.7807958855318597,
+      "std": 0.005331387003352066,
+      "drift_ratio": 0.0004118689870678093,
+      "lag_1_acf": 0.2836057409107972,
+      "lag_2_acf": 0.20579802966692506,
+      "lag_4_acf": 0.12027455813611784,
+      "pearson_r_with_merged": -0.04782166930126093,
+      "spearman_rho_with_merged": -0.0770958695794889
+    }
+  }
+}
