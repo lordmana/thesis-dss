@@ -211,7 +211,19 @@ def enforce_step2_types_and_pit_timestamps(frame: pl.DataFrame | pl.LazyFrame) -
                 .otherwise(parsed_ts)
                 .alias(ts_col)
             )
-    return frame.with_columns(exprs) if exprs else frame
+    cleaned = frame.with_columns(exprs) if exprs else frame
+    if {"event_type", "action", "merged", "merged_at"}.issubset(schema):
+        cleaned = cleaned.with_columns(
+            pl.when(
+                (pl.col("event_type").cast(pl.String) == "PullRequestEvent")
+                & (pl.col("action").cast(pl.String) == "closed")
+                & pl.col("merged_at").is_not_null()
+            )
+            .then(pl.lit(True, dtype=pl.Boolean))
+            .otherwise(pl.col("merged").cast(pl.Boolean))
+            .alias("merged")
+        )
+    return cleaned
 
 
 def _build_scalar_hash_map(df: pl.DataFrame) -> dict[str, str]:

@@ -453,6 +453,80 @@ def test_point_in_time_anti_leakage_on_future_merge() -> None:
     assert day_t5_row["pr_closed_cnt"] == 1
 
 
+def test_pr_merged_fallback_uses_valid_pit_merged_at_and_rejects_sentinel_or_future() -> None:
+    day_valid = datetime(2024, 3, 4, 14, 0, tzinfo=UTC)
+    day_sentinel = datetime(2024, 3, 5, 14, 0, tzinfo=UTC)
+    day_future = datetime(2024, 3, 6, 14, 0, tzinfo=UTC)
+    rows = [
+        _make_event_row(
+            org_name="org_a",
+            repo_name="org_a/repo_1",
+            event_type="PullRequestEvent",
+            action="closed",
+            number=101,
+            merged=False,
+            merged_at=day_valid,
+            closed_at=day_valid,
+            merged_by="merger_valid",
+            created_at=day_valid,
+        ),
+        _make_event_row(
+            org_name="org_a",
+            repo_name="org_a/repo_1",
+            event_type="PullRequestEvent",
+            action="closed",
+            number=102,
+            merged=False,
+            merged_at=datetime(1970, 1, 1, 0, 0, tzinfo=UTC),
+            closed_at=day_sentinel,
+            merged_by="merger_sentinel",
+            created_at=day_sentinel,
+        ),
+        _make_event_row(
+            org_name="org_a",
+            repo_name="org_a/repo_1",
+            event_type="PullRequestEvent",
+            action="closed",
+            number=103,
+            merged=False,
+            merged_at=day_future + timedelta(days=2),
+            closed_at=day_future,
+            merged_by="merger_future",
+            created_at=day_future,
+        ),
+    ]
+    df = _build_step1_df(rows).with_columns(pl.lit(SplitRole.CORE_TRAIN_VAL.value).alias("split_role"))
+    typed = enforce_step2_types_and_pit_timestamps(df)
+    typed_rows = typed.sort("number").to_dicts()
+    assert typed_rows[0]["merged"] is True
+    assert typed_rows[1]["merged"] is False
+    assert typed_rows[1]["merged_at"] is None
+    assert typed_rows[2]["merged"] is False
+    assert typed_rows[2]["merged_at"] is None
+
+    anonymised = anonymise_contributor_frame(typed)
+    spans_df = pl.DataFrame(
+        [
+            {
+                "org_name": "org_a",
+                "repo_name": "org_a/repo_1",
+                "partition_role": "core",
+                "split_role": SplitRole.CORE_TRAIN_VAL.value,
+                "span_start": date(2024, 3, 4),
+                "span_end": date(2024, 3, 17),
+                "kept_weeks": 2,
+                "dropped_odd_weeks": 0,
+                "kept_biweeks": 1,
+            }
+        ]
+    )
+    panel, _ = build_point_in_time_daily_panel(anonymised, Step2Config(), spans_df=spans_df)
+    assert panel.filter(pl.col("date") == date(2024, 3, 4)).to_dicts()[0]["pr_merged_cnt"] == 1
+    assert panel.filter(pl.col("date") == date(2024, 3, 4)).to_dicts()[0]["unique_mergers_cnt"] == 1
+    assert panel.filter(pl.col("date") == date(2024, 3, 5)).to_dicts()[0]["pr_merged_cnt"] == 0
+    assert panel.filter(pl.col("date") == date(2024, 3, 6)).to_dicts()[0]["pr_merged_cnt"] == 0
+
+
 def test_two_iteration_train_only_eda_is_invariant_to_test_sets() -> None:
     rng = np.random.default_rng(1984)
     n_train = 120

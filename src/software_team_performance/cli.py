@@ -4,7 +4,9 @@ import argparse
 from typing import Sequence
 
 from software_team_performance.extraction.pipeline import main as step1_main
+from software_team_performance.features_targets.pipeline import main as step3_main
 from software_team_performance.preparation.pipeline import main as step2_main
+from software_team_performance.splitting.pipeline import main as step4_main
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -18,6 +20,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     step2_parser = subparsers.add_parser("step2")
     step2_parser.add_argument("--project-root", type=str, default=None)
     step2_parser.add_argument("--dry-run", action="store_true")
+
+    step3_parser = subparsers.add_parser("step3")
+    step3_parser.add_argument("--project-root", type=str, default=None)
+    step3_parser.add_argument("--max-workers", type=int, default=None)
+    step3_parser.add_argument("--dry-run", action="store_true")
+
+    step4_parser = subparsers.add_parser("step4")
+    step4_parser.add_argument("--project-root", type=str, default=None)
+    step4_parser.add_argument("--dry-run", action="store_true")
 
     args, remaining = parser.parse_known_args(argv)
     if args.command == "step1":
@@ -37,6 +48,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             forwarded_step2.append("--dry-run")
         return step2_main(forwarded_step2)
+
+    if args.command == "step3":
+        forwarded_step3: list[str] = list(remaining)
+        if args.project_root:
+            forwarded_step3.extend(["--project-root", args.project_root])
+        if args.max_workers is not None:
+            forwarded_step3.extend(["--max-workers", str(args.max_workers)])
+        if args.dry_run:
+            forwarded_step3.append("--dry-run")
+        return step3_main(forwarded_step3)
+
+    if args.command == "step4":
+        forwarded_step4: list[str] = list(remaining)
+        if args.project_root:
+            forwarded_step4.extend(["--project-root", args.project_root])
+        if args.dry_run:
+            forwarded_step4.append("--dry-run")
+        return step4_main(forwarded_step4)
 
     parser.print_help()
     return 0

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import polars as pl
@@ -204,10 +204,20 @@ def aggregate_point_in_time_daily_events(
     is_push = ev == "PushEvent"
     is_member = ev == "MemberEvent"
 
+    epoch_utc = datetime(1970, 1, 2, 0, 0, 0)
     merged_pit_ok = pl.col("merged_at").is_null() | (pl.col("merged_at").dt.date() <= pl.col("date"))
+    merged_at_valid_pit = (
+        pl.col("merged_at").is_not_null()
+        & (pl.col("merged_at").dt.replace_time_zone(None) >= pl.lit(epoch_utc))
+        & (pl.col("merged_at").dt.date() <= pl.col("date"))
+    )
     closed_pit_ok = pl.col("closed_at").is_null() | (pl.col("closed_at").dt.date() <= pl.col("date"))
     is_pr_closed_pit = is_pr & (act == "closed") & closed_pit_ok
-    is_pr_merged_pit = is_pr_closed_pit & pl.col("merged").fill_null(False) & merged_pit_ok
+    is_pr_merged_pit = (
+        is_pr_closed_pit
+        & (pl.col("merged").fill_null(False) | merged_at_valid_pit)
+        & merged_pit_ok
+    )
     is_issue_closed_pit = is_issue & (act == "closed") & closed_pit_ok
 
     agg_df = (

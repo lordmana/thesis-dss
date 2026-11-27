@@ -27,6 +27,8 @@ dependencies = [
 stp = "software_team_performance.cli:main"
 stp-step1 = "software_team_performance.extraction.pipeline:main"
 stp-step2 = "software_team_performance.preparation.pipeline:main"
+stp-step3 = "software_team_performance.features_targets.pipeline:main"
+stp-step4 = "software_team_performance.splitting.pipeline:main"
 
 [dependency-groups]
 dev = [
