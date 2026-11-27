@@ -3,7 +3,7 @@ name = "software-team-performance"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 dependencies = [
     "aiohttp>=3.13.5",
     "fastparquet>=2024.11.0",
@@ -13,18 +13,28 @@ dependencies = [
     "numpy>=2.0.2",
     "pandas>=2.3.3",
     "polars>=2.0.0",
+    "pyarrow>=25.0.1",
+    "pycountry>=26.2.16",
+    "pycountry-convert>=0.7.2",
+    "pydantic>=2.14.4",
     "requests>=2.32.5",
     "scikit-learn>=1.6.1",
     "scipy>=1.13.1",
+    "tenacity>=9.2.1",
 ]
 
 [project.scripts]
 stp = "software_team_performance.cli:main"
+stp-step1 = "software_team_performance.extraction.pipeline:main"
 
 [dependency-groups]
 dev = [
     "ipykernel>=6.31.0",
+    "jupyter-client>=8.10.0",
+    "nbconvert>=7.17.2",
+    "nbformat>=5.11.1",
     "pytest>=8.4.2",
+    "seaborn>=0.13.2",
 ]
 
 [build-system]
@@ -36,4 +46,5 @@ packages = ["src/software_team_performance"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+norecursedirs = ["old", ".*", "_*"]
 addopts = "--import-mode=importlib"

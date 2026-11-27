@@ -31,7 +31,7 @@ from software_team_performance.feature_pipeline.contracts import (
     select_feature_tier,
     validate_spine_alignment,
 )
-from scripts.extract_github_events import EXPORT_COLUMNS
+from software_team_performance.extraction import EXPORT_COLUMNS
 from software_team_performance.feature_pipeline.pipeline import (
     build_repo_week_features,
     validate_null_and_inf_safety,
