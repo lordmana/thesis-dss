@@ -4,6 +4,7 @@ import argparse
 from typing import Sequence
 
 from software_team_performance.extraction.pipeline import main as step1_main
+from software_team_performance.preparation.pipeline import main as step2_main
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -13,6 +14,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     step1_parser.add_argument("--project-root", type=str, default=None)
     step1_parser.add_argument("--refresh-stats-cache", action="store_true")
     step1_parser.add_argument("--rebuild-parquet", action="store_true")
+
+    step2_parser = subparsers.add_parser("step2")
+    step2_parser.add_argument("--project-root", type=str, default=None)
+    step2_parser.add_argument("--dry-run", action="store_true")
 
     args, remaining = parser.parse_known_args(argv)
     if args.command == "step1":
@@ -24,6 +29,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.rebuild_parquet:
             forwarded.append("--rebuild-parquet")
         return step1_main(forwarded)
+
+    if args.command == "step2":
+        forwarded_step2: list[str] = list(remaining)
+        if args.project_root:
+            forwarded_step2.extend(["--project-root", args.project_root])
+        if args.dry_run:
+            forwarded_step2.append("--dry-run")
+        return step2_main(forwarded_step2)
 
     parser.print_help()
     return 0

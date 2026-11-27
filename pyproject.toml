@@ -26,6 +26,7 @@ dependencies = [
 [project.scripts]
 stp = "software_team_performance.cli:main"
 stp-step1 = "software_team_performance.extraction.pipeline:main"
+stp-step2 = "software_team_performance.preparation.pipeline:main"
 
 [dependency-groups]
 dev = [
