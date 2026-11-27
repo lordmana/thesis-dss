@@ -11,6 +11,7 @@ dependencies = [
     "networkx>=3.2.1",
     "nltk>=3.10.3",
     "numpy>=2.0.2",
+    "optuna>=5.1.0",
     "pandas>=2.3.3",
     "polars>=2.0.0",
     "pyarrow>=25.0.1",
@@ -21,6 +22,7 @@ dependencies = [
     "scikit-learn>=1.6.1",
     "scipy>=1.13.1",
     "tenacity>=9.2.1",
+    "xgboost>=3.4.1",
 ]
 
 [project.scripts]
@@ -29,6 +31,7 @@ stp-step1 = "software_team_performance.extraction.pipeline:main"
 stp-step2 = "software_team_performance.preparation.pipeline:main"
 stp-step3 = "software_team_performance.features_targets.pipeline:main"
 stp-step4 = "software_team_performance.splitting.pipeline:main"
+stp-step5 = "software_team_performance.training.pipeline:main"
 
 [dependency-groups]
 dev = [
