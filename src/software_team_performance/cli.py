@@ -4,6 +4,7 @@ import argparse
 from typing import Sequence
 
 from software_team_performance.evaluation.pipeline import main as step6_main
+from software_team_performance.explanation.pipeline import main as step7_main
 from software_team_performance.extraction.pipeline import main as step1_main
 from software_team_performance.features_targets.pipeline import main as step3_main
 from software_team_performance.preparation.pipeline import main as step2_main
@@ -43,6 +44,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     step6_parser.add_argument("--bootstrap-reps", type=int, default=None)
     step6_parser.add_argument("--n-jobs", type=int, default=None)
     step6_parser.add_argument("--dry-run", action="store_true")
+
+    step7_parser = subparsers.add_parser("step7")
+    step7_parser.add_argument("--project-root", type=str, default=None)
+    step7_parser.add_argument("--background-size", type=int, default=None)
+    step7_parser.add_argument("--bootstrap-reps", type=int, default=None)
+    step7_parser.add_argument("--n-jobs", type=int, default=None)
+    step7_parser.add_argument("--dry-run", action="store_true")
 
     args, remaining = parser.parse_known_args(argv)
     if args.command == "step1":
@@ -104,6 +112,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             forwarded_step6.append("--dry-run")
         return step6_main(forwarded_step6)
+
+    if args.command == "step7":
+        forwarded_step7: list[str] = list(remaining)
+        if args.project_root:
+            forwarded_step7.extend(["--project-root", args.project_root])
+        if args.background_size is not None:
+            forwarded_step7.extend(["--background-size", str(args.background_size)])
+        if args.bootstrap_reps is not None:
+            forwarded_step7.extend(["--bootstrap-reps", str(args.bootstrap_reps)])
+        if args.n_jobs is not None:
+            forwarded_step7.extend(["--n-jobs", str(args.n_jobs)])
+        if args.dry_run:
+            forwarded_step7.append("--dry-run")
+        return step7_main(forwarded_step7)
 
     parser.print_help()
     return 0
