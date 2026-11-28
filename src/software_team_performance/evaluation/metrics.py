@@ -63,6 +63,13 @@ def compute_point_metrics(
     y_p = np.asarray(y_pred, dtype=np.float64)
     y_n = np.asarray(y_naive, dtype=np.float64)
     base = compute_regression_metrics(y_t, y_p, y_n, train_naive_mae)
+    err = y_t - y_p
+    abs_err = np.abs(err)
+    signed_bias = float(np.mean(err)) if err.size > 0 else 0.0
+    median_signed_error = float(np.median(err)) if err.size > 0 else 0.0
+    overprediction_rate = float(np.mean(y_p > y_t)) if err.size > 0 else 0.0
+    abs_error_p95 = float(np.percentile(abs_err, 95.0)) if abs_err.size > 0 else 0.0
+    abs_error_p99 = float(np.percentile(abs_err, 99.0)) if abs_err.size > 0 else 0.0
     naive_err = y_t - y_n
     test_naive_mae = float(np.mean(np.abs(naive_err)))
     test_naive_rmse = float(np.sqrt(np.mean(naive_err ** 2)))
@@ -76,6 +83,11 @@ def compute_point_metrics(
         "skill_rmse": skill_rmse,
         "spearman_rho": rho,
         "spearman_p_value": p_val,
+        "signed_bias": signed_bias,
+        "median_signed_error": median_signed_error,
+        "overprediction_rate": overprediction_rate,
+        "abs_error_p95": abs_error_p95,
+        "abs_error_p99": abs_error_p99,
         "train_naive_mae": float(train_naive_mae),
         "test_naive_mae": test_naive_mae,
         "test_naive_rmse": test_naive_rmse,

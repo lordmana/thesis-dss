@@ -6,10 +6,15 @@ import numpy as np
 import polars as pl
 
 from software_team_performance.evaluation.config import (
+    BGL_FAIRNESS_DIMENSIONS,
+    BGL_LOSS_METRICS,
+    DEFAULT_MIN_STRATUM_ROWS,
+    DEFAULT_WORST_CASE_TOP_K,
     WEIGHT_SENSITIVITY_SCHEMES,
     ActivityTierBinary,
     ActivityTierTertile,
     EvaluationTestPartition,
+    FailureDirection,
 )
 from software_team_performance.evaluation.metrics import (
     compute_point_metrics,
@@ -17,6 +22,8 @@ from software_team_performance.evaluation.metrics import (
 )
 from software_team_performance.evaluation.schemas import (
     ActivityCutpoints,
+    BoundedGroupLossRecord,
+    ResidualTailSummary,
     WeightSensitivitySummary,
 )
 from software_team_performance.extraction.schemas import GLOBAL_RANDOM_SEED
@@ -163,6 +170,11 @@ def run_stratification_audit(
                                 "skill_rmse": metrics["skill_rmse"],
                                 "spearman_rho": metrics["spearman_rho"],
                                 "spearman_p_value": metrics["spearman_p_value"],
+                                "signed_bias": metrics["signed_bias"],
+                                "median_signed_error": metrics["median_signed_error"],
+                                "overprediction_rate": metrics["overprediction_rate"],
+                                "abs_error_p95": metrics["abs_error_p95"],
+                                "abs_error_p99": metrics["abs_error_p99"],
                             }
                         )
     schema: dict[str, pl.DataType] = {
@@ -181,10 +193,269 @@ def run_stratification_audit(
         "skill_rmse": pl.Float64,
         "spearman_rho": pl.Float64,
         "spearman_p_value": pl.Float64,
+        "signed_bias": pl.Float64,
+        "median_signed_error": pl.Float64,
+        "overprediction_rate": pl.Float64,
+        "abs_error_p95": pl.Float64,
+        "abs_error_p99": pl.Float64,
     }
     return pl.DataFrame(rows, schema=schema).sort(
         ["partition", "dimension", "target_kind", "learner_kind", "stratum"]
     )
+
+
+def _classify_failure_direction(signed_error: float) -> str:
+    if signed_error > 1e-15:
+        return FailureDirection.UNDER_PREDICTION.value
+    if signed_error < -1e-15:
+        return FailureDirection.OVER_PREDICTION.value
+    return FailureDirection.EXACT.value
+
+
+def extract_worst_case_residuals(
+    predictions_df: pl.DataFrame,
+    train_naive_mae_map: Mapping[TargetKind, float],
+    *,
+    top_k: int = DEFAULT_WORST_CASE_TOP_K,
+) -> tuple[pl.DataFrame, list[ResidualTailSummary]]:
+    outlier_rows: list[dict[str, object]] = []
+    summaries: list[ResidualTailSummary] = []
+
+    for partition in (
+        EvaluationTestPartition.CORE_INTERNAL_TEST,
+        EvaluationTestPartition.EXTERNAL_OOS_TEST,
+    ):
+        part_df = predictions_df.filter(pl.col("partition") == partition.value)
+        n_rows = part_df.height
+        if n_rows == 0:
+            continue
+
+        top_1pct_n = max(1, int(np.ceil(0.01 * n_rows)))
+        top_5pct_n = max(1, int(np.ceil(0.05 * n_rows)))
+        effective_k = min(top_k, n_rows)
+
+        for target_kind in (TargetKind.TPS, TargetKind.NATIVE_PR):
+            t_key = target_kind.value
+            scale = float(train_naive_mae_map[target_kind])
+            y_true_col = f"{t_key}_y_true"
+            y_naive_col = f"{t_key}_y_pred_naive"
+
+            for learner_kind in (
+                LearnerKind.NAIVE,
+                LearnerKind.ELASTICNET,
+                LearnerKind.XGBOOST,
+            ):
+                l_key = learner_kind.value
+                y_pred_col = f"{t_key}_y_pred_{l_key}"
+
+                scored = (
+                    part_df.select(
+                        [
+                            "sample_id",
+                            "org_name",
+                            "repo_name",
+                            "origin_date",
+                            "target_start_date",
+                            "target_end_date",
+                            "continent",
+                            "subregion",
+                            "past_14d_activity",
+                            "past_activity_tier_binary",
+                            "past_activity_tier_tertile",
+                            pl.col(y_true_col).cast(pl.Float64).alias("y_true"),
+                            pl.col(y_pred_col).cast(pl.Float64).alias("y_pred"),
+                            pl.col(y_naive_col).cast(pl.Float64).alias("y_naive"),
+                        ]
+                    )
+                    .with_columns((pl.col("y_true") - pl.col("y_pred")).alias("signed_error"))
+                    .with_columns(pl.col("signed_error").abs().alias("abs_error"))
+                    .with_columns((pl.col("signed_error") ** 2).alias("sq_error"))
+                    .sort(["abs_error", "sample_id"], descending=[True, False])
+                )
+
+                abs_arr = scored["abs_error"].to_numpy()
+                sq_arr = scored["sq_error"].to_numpy()
+                total_abs = float(np.sum(abs_arr))
+                total_sq = float(np.sum(sq_arr))
+                top_1pct_share = (
+                    float(np.sum(abs_arr[:top_1pct_n]) / total_abs) if total_abs > 0.0 else 0.0
+                )
+                top_5pct_share = (
+                    float(np.sum(sq_arr[:top_5pct_n]) / total_sq) if total_sq > 0.0 else 0.0
+                )
+
+                top_records = scored.head(effective_k).to_dicts()
+                under_cnt = 0
+                over_cnt = 0
+                high_tier_cnt = 0
+                for rank_idx, rec in enumerate(top_records, start=1):
+                    signed_err = float(rec["signed_error"])
+                    abs_err = float(rec["abs_error"])
+                    direction = _classify_failure_direction(signed_err)
+                    if direction == FailureDirection.UNDER_PREDICTION.value:
+                        under_cnt += 1
+                    elif direction == FailureDirection.OVER_PREDICTION.value:
+                        over_cnt += 1
+                    if str(rec["past_activity_tier_tertile"]).strip().lower() == "high":
+                        high_tier_cnt += 1
+                    scaled_err = float(abs_err / scale) if scale > 0.0 else float("nan")
+                    outlier_rows.append(
+                        {
+                            "partition": partition.value,
+                            "target_kind": t_key,
+                            "learner_kind": l_key,
+                            "outlier_rank": rank_idx,
+                            "sample_id": int(rec["sample_id"]),
+                            "org_name": str(rec["org_name"]),
+                            "repo_name": str(rec["repo_name"]),
+                            "origin_date": rec["origin_date"],
+                            "target_start_date": rec["target_start_date"],
+                            "target_end_date": rec["target_end_date"],
+                            "continent": str(rec["continent"]),
+                            "subregion": str(rec["subregion"]),
+                            "past_14d_activity": float(rec["past_14d_activity"]),
+                            "past_activity_tier_binary": str(rec["past_activity_tier_binary"]),
+                            "past_activity_tier_tertile": str(rec["past_activity_tier_tertile"]),
+                            "y_true": float(rec["y_true"]),
+                            "y_pred": float(rec["y_pred"]),
+                            "y_naive": float(rec["y_naive"]),
+                            "signed_error": signed_err,
+                            "abs_error": abs_err,
+                            "scaled_abs_error": scaled_err,
+                            "failure_direction": direction,
+                        }
+                    )
+
+                summaries.append(
+                    ResidualTailSummary(
+                        partition=partition,
+                        target_kind=target_kind,
+                        learner_kind=learner_kind,
+                        n_rows=n_rows,
+                        top_k=effective_k,
+                        top_1pct_row_count=top_1pct_n,
+                        top_5pct_row_count=top_5pct_n,
+                        top_1pct_abs_error_share=top_1pct_share,
+                        top_5pct_sq_error_share=top_5pct_share,
+                        top_k_underprediction_share=float(under_cnt / effective_k),
+                        top_k_overprediction_share=float(over_cnt / effective_k),
+                        top_k_high_activity_tertile_share=float(high_tier_cnt / effective_k),
+                        max_abs_error=float(abs_arr[0]) if abs_arr.size > 0 else 0.0,
+                    )
+                )
+
+    schema: dict[str, pl.DataType] = {
+        "partition": pl.String,
+        "target_kind": pl.String,
+        "learner_kind": pl.String,
+        "outlier_rank": pl.Int64,
+        "sample_id": pl.Int64,
+        "org_name": pl.String,
+        "repo_name": pl.String,
+        "origin_date": pl.Date,
+        "target_start_date": pl.Date,
+        "target_end_date": pl.Date,
+        "continent": pl.String,
+        "subregion": pl.String,
+        "past_14d_activity": pl.Float64,
+        "past_activity_tier_binary": pl.String,
+        "past_activity_tier_tertile": pl.String,
+        "y_true": pl.Float64,
+        "y_pred": pl.Float64,
+        "y_naive": pl.Float64,
+        "signed_error": pl.Float64,
+        "abs_error": pl.Float64,
+        "scaled_abs_error": pl.Float64,
+        "failure_direction": pl.String,
+    }
+    return pl.DataFrame(outlier_rows, schema=schema), summaries
+
+
+def compute_bounded_group_loss_audit(
+    stratification_df: pl.DataFrame,
+    *,
+    min_stratum_rows: int = DEFAULT_MIN_STRATUM_ROWS,
+    dimensions: Sequence[str] = BGL_FAIRNESS_DIMENSIONS,
+    loss_metrics: Sequence[str] = BGL_LOSS_METRICS,
+) -> tuple[pl.DataFrame, list[BoundedGroupLossRecord]]:
+    eligible = stratification_df.filter(
+        pl.col("dimension").is_in(list(dimensions)) & (pl.col("n_rows") >= min_stratum_rows)
+    )
+    rows: list[dict[str, object]] = []
+    records: list[BoundedGroupLossRecord] = []
+
+    partitions = sorted(eligible["partition"].unique().to_list())
+    for part_val in partitions:
+        partition = EvaluationTestPartition(part_val)
+        for dim in dimensions:
+            for target_kind in (TargetKind.TPS, TargetKind.NATIVE_PR):
+                for learner_kind in (
+                    LearnerKind.NAIVE,
+                    LearnerKind.ELASTICNET,
+                    LearnerKind.XGBOOST,
+                ):
+                    sub = eligible.filter(
+                        (pl.col("partition") == part_val)
+                        & (pl.col("dimension") == dim)
+                        & (pl.col("target_kind") == target_kind.value)
+                        & (pl.col("learner_kind") == learner_kind.value)
+                    ).sort("stratum")
+                    if sub.height < 2:
+                        continue
+                    strata = sub["stratum"].to_list()
+                    bias_arr = sub["signed_bias"].to_numpy()
+                    max_abs_bias = float(np.max(np.abs(bias_arr)))
+                    bias_range = float(np.max(bias_arr) - np.min(bias_arr))
+                    for loss_metric in loss_metrics:
+                        losses = sub[loss_metric].to_numpy()
+                        worst_idx = int(np.argmax(losses))
+                        best_idx = int(np.argmin(losses))
+                        worst_loss = float(losses[worst_idx])
+                        best_loss = float(losses[best_idx])
+                        bgl_gap = float(worst_loss - best_loss)
+                        ratio = (
+                            1.0
+                            if (worst_loss <= 1e-12 and best_loss <= 1e-12)
+                            else float(worst_loss / max(best_loss, 1e-12))
+                        )
+                        rec = BoundedGroupLossRecord(
+                            partition=partition,
+                            dimension=dim,
+                            target_kind=target_kind,
+                            learner_kind=learner_kind,
+                            loss_metric=loss_metric,
+                            n_eligible_strata=sub.height,
+                            min_stratum_rows_threshold=min_stratum_rows,
+                            worst_group_stratum=str(strata[worst_idx]),
+                            worst_group_loss=worst_loss,
+                            best_group_stratum=str(strata[best_idx]),
+                            best_group_loss=best_loss,
+                            bgl_max_gap=bgl_gap,
+                            worst_to_best_ratio=ratio,
+                            max_abs_group_signed_bias=max_abs_bias,
+                            group_signed_bias_range=bias_range,
+                        )
+                        records.append(rec)
+                        rows.append(rec.model_dump(mode="json"))
+
+    schema: dict[str, pl.DataType] = {
+        "partition": pl.String,
+        "dimension": pl.String,
+        "target_kind": pl.String,
+        "learner_kind": pl.String,
+        "loss_metric": pl.String,
+        "n_eligible_strata": pl.Int64,
+        "min_stratum_rows_threshold": pl.Int64,
+        "worst_group_stratum": pl.String,
+        "worst_group_loss": pl.Float64,
+        "best_group_stratum": pl.String,
+        "best_group_loss": pl.Float64,
+        "bgl_max_gap": pl.Float64,
+        "worst_to_best_ratio": pl.Float64,
+        "max_abs_group_signed_bias": pl.Float64,
+        "group_signed_bias_range": pl.Float64,
+    }
+    return pl.DataFrame(rows, schema=schema), records
 
 
 def run_tps_weight_sensitivity(

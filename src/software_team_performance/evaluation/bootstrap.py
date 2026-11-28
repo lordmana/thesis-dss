@@ -102,11 +102,17 @@ def run_cluster_bootstrap(
                 scale,
             )
 
-            abs_err = np.abs(y_true - y_pred)
-            sq_err = (y_true - y_pred) ** 2
+            signed_err = y_true - y_pred
+            abs_err = np.abs(signed_err)
+            sq_err = signed_err ** 2
+            cluster_signed = np.asarray(
+                [float(np.sum(signed_err[sl])) for sl in cluster_slices],
+                dtype=np.float64,
+            )
             cluster_abs = np.asarray([float(np.sum(abs_err[sl])) for sl in cluster_slices], dtype=np.float64)
             cluster_sq = np.asarray([float(np.sum(sq_err[sl])) for sl in cluster_slices], dtype=np.float64)
 
+            signed_bias_boot = cluster_signed[draw_matrix].sum(axis=1) / rep_row_counts
             mae_boot = cluster_abs[draw_matrix].sum(axis=1) / rep_row_counts
             rmse_boot = np.sqrt(cluster_sq[draw_matrix].sum(axis=1) / rep_row_counts)
             mase_boot = mae_boot / scale if scale > 0.0 else np.full(bootstrap_reps, np.nan)
@@ -120,6 +126,7 @@ def run_cluster_bootstrap(
                 rho_b, _ = safe_spearman_with_pvalue(yt_b, yp_b)
                 rho_boot[b] = rho_b
 
+            boot_arrays[(target_kind, learner_kind, "signed_bias")] = signed_bias_boot
             boot_arrays[(target_kind, learner_kind, "mae")] = mae_boot
             boot_arrays[(target_kind, learner_kind, "rmse")] = rmse_boot
             boot_arrays[(target_kind, learner_kind, "mase")] = mase_boot
@@ -132,19 +139,37 @@ def run_cluster_bootstrap(
             rmse_boot = boot_arrays[(target_kind, learner_kind, "rmse")]
             skill_mae_boot = np.where(
                 naive_mae_boot > 0.0,
-                1.0 - (mae_boot / naive_mae_boot),
+                1.0 - np.divide(
+                    mae_boot,
+                    naive_mae_boot,
+                    out=np.zeros_like(mae_boot),
+                    where=naive_mae_boot > 0.0,
+                ),
                 0.0,
             )
             skill_rmse_boot = np.where(
                 naive_rmse_boot > 0.0,
-                1.0 - (rmse_boot / naive_rmse_boot),
+                1.0 - np.divide(
+                    rmse_boot,
+                    naive_rmse_boot,
+                    out=np.zeros_like(rmse_boot),
+                    where=naive_rmse_boot > 0.0,
+                ),
                 0.0,
             )
             boot_arrays[(target_kind, learner_kind, "skill_mae")] = skill_mae_boot
             boot_arrays[(target_kind, learner_kind, "skill_rmse")] = skill_rmse_boot
 
     rows: list[dict[str, object]] = []
-    metric_order = ("mae", "rmse", "mase", "skill_mae", "skill_rmse", "spearman_rho")
+    metric_order = (
+        "mae",
+        "rmse",
+        "mase",
+        "skill_mae",
+        "skill_rmse",
+        "spearman_rho",
+        "signed_bias",
+    )
     for target_kind in (TargetKind.TPS, TargetKind.NATIVE_PR):
         for learner_kind in target_learners:
             pt = point_arrays[(target_kind, learner_kind)]

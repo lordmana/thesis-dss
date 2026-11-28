@@ -36,6 +36,13 @@ class PointMetricsRecord(BaseModel):
     skill_rmse: float
     spearman_rho: float
     spearman_p_value: float
+    signed_bias: float
+    median_signed_error: float
+    overprediction_rate: float
+    abs_error_p95: float
+    abs_error_p99: float
+    signed_bias_ci95_low: float | None = None
+    signed_bias_ci95_high: float | None = None
     train_naive_mae: float
     test_naive_mae: float
     test_naive_rmse: float
@@ -137,6 +144,44 @@ class WeightSensitivitySummary(BaseModel):
     matches_w0_mase_ranking: bool
 
 
+class ResidualTailSummary(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    partition: EvaluationTestPartition
+    target_kind: TargetKind
+    learner_kind: LearnerKind
+    n_rows: int
+    top_k: int
+    top_1pct_row_count: int
+    top_5pct_row_count: int
+    top_1pct_abs_error_share: float
+    top_5pct_sq_error_share: float
+    top_k_underprediction_share: float
+    top_k_overprediction_share: float
+    top_k_high_activity_tertile_share: float
+    max_abs_error: float
+
+
+class BoundedGroupLossRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    partition: EvaluationTestPartition
+    dimension: str
+    target_kind: TargetKind
+    learner_kind: LearnerKind
+    loss_metric: str
+    n_eligible_strata: int
+    min_stratum_rows_threshold: int
+    worst_group_stratum: str
+    worst_group_loss: float
+    best_group_stratum: str
+    best_group_loss: float
+    bgl_max_gap: float
+    worst_to_best_ratio: float
+    max_abs_group_signed_bias: float
+    group_signed_bias_range: float
+
+
 class Step6EvaluationManifest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -154,3 +199,6 @@ class Step6EvaluationManifest(BaseModel):
     paired_repo_tests: list[PairedRepoTestRecord]
     activity_cutpoints: ActivityCutpoints
     weight_sensitivity_summary: list[WeightSensitivitySummary]
+    residual_tail_summaries: list[ResidualTailSummary]
+    bounded_group_loss_audit: list[BoundedGroupLossRecord]
+    fairness_metric_rationale: str

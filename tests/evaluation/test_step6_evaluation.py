@@ -14,12 +14,15 @@ from software_team_performance.evaluation import (
     WEIGHT_SENSITIVITY_SCHEMES,
     ClusterUnit,
     EvaluationTestPartition,
+    FailureDirection,
     Step6Config,
     Step6EvaluationManifest,
     assign_causal_activity_tiers,
+    compute_bounded_group_loss_audit,
     compute_cliffs_delta,
     compute_cohens_dz,
     compute_point_metrics,
+    extract_worst_case_residuals,
     fit_causal_activity_cutpoints,
     holm_bonferroni_adjust,
     run_cluster_bootstrap,
@@ -782,3 +785,271 @@ def test_tps_weight_sensitivity_w0_reproduction_and_input_immutability(
             assert float(w0_row["rmse"][0]) == pytest.approx(pt.rmse, abs=1e-12)
             assert float(w0_row["mase"][0]) == pytest.approx(pt.mase, abs=1e-12)
             assert float(w0_row["spearman_rho"][0]) == pytest.approx(pt.spearman_rho, abs=1e-12)
+
+    assert cfg.worst_case_residuals_path.exists()
+    assert cfg.fairness_bgl_report_path.exists()
+    assert len(manifest.residual_tail_summaries) == 12
+    assert len(manifest.bounded_group_loss_audit) > 0
+    assert "Bounded Group Loss" in manifest.fairness_metric_rationale
+    assert "Demographic Parity" in manifest.fairness_metric_rationale
+    for pt_rec in manifest.point_metrics:
+        assert pt_rec.signed_bias_ci95_low is not None
+        assert pt_rec.signed_bias_ci95_high is not None
+        assert pt_rec.signed_bias_ci95_low <= pt_rec.signed_bias_ci95_high
+    boot_df = pl.read_parquet(cfg.point_and_bootstrap_metrics_path)
+    assert boot_df.filter(pl.col("metric") == "signed_bias").height == 12
+
+
+def test_signed_bias_tail_quantiles_and_bootstrap_ci() -> None:
+    y_true = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+    y_pred = np.array([0.5, 2.5, 3.0, 3.0, 6.0], dtype=np.float64)
+    y_naive = np.array([2.0, 2.0, 2.0, 2.0, 2.0], dtype=np.float64)
+    metrics = compute_point_metrics(y_true, y_pred, y_naive, 1.0)
+    expected_err = np.array([0.5, -0.5, 0.0, 1.0, -1.0], dtype=np.float64)
+    expected_abs = np.abs(expected_err)
+    assert metrics["signed_bias"] == pytest.approx(float(np.mean(expected_err)))
+    assert metrics["median_signed_error"] == pytest.approx(0.0)
+    assert metrics["overprediction_rate"] == pytest.approx(2.0 / 5.0)
+    assert metrics["abs_error_p95"] == pytest.approx(float(np.percentile(expected_abs, 95.0)))
+    assert metrics["abs_error_p99"] == pytest.approx(float(np.percentile(expected_abs, 99.0)))
+
+    rows = [
+        (f"org_{i:02d}", f"org_{i:02d}/repo", 1.0, 1.0, 0.7, 1.3, 10.0, 10.0, 8.0, 12.0)
+        for i in range(25)
+    ]
+    pred_df = _make_prediction_frame(EvaluationTestPartition.CORE_INTERNAL_TEST, rows)
+    _, boot_df = run_cluster_bootstrap(
+        pred_df,
+        EvaluationTestPartition.CORE_INTERNAL_TEST,
+        {TargetKind.TPS: 0.5, TargetKind.NATIVE_PR: 2.0},
+        bootstrap_reps=40,
+        seed=GLOBAL_RANDOM_SEED,
+    )
+    en_bias = boot_df.filter(
+        (pl.col("record_kind") == "model_metric")
+        & (pl.col("target_scope") == "tps")
+        & (pl.col("learner_or_pair") == "elasticnet")
+        & (pl.col("metric") == "signed_bias")
+    )
+    xgb_bias = boot_df.filter(
+        (pl.col("record_kind") == "model_metric")
+        & (pl.col("target_scope") == "tps")
+        & (pl.col("learner_or_pair") == "xgboost")
+        & (pl.col("metric") == "signed_bias")
+    )
+    assert float(en_bias["point_estimate"][0]) == pytest.approx(0.3)
+    assert float(en_bias["ci95_low"][0]) == pytest.approx(0.3)
+    assert float(en_bias["ci95_high"][0]) == pytest.approx(0.3)
+    assert float(xgb_bias["point_estimate"][0]) == pytest.approx(-0.3)
+    assert float(xgb_bias["ci95_low"][0]) == pytest.approx(-0.3)
+    assert float(xgb_bias["ci95_high"][0]) == pytest.approx(-0.3)
+
+
+def test_worst_case_residuals_ranking_and_tail_concentration() -> None:
+    rows = []
+    for i in range(100):
+        org = f"org_{i % 10:02d}"
+        repo = f"{org}/repo"
+        tps_y = 0.5
+        tps_x = 0.49
+        pr_y = 10.0
+        pr_x = 9.8
+        if i == 5:
+            tps_y = 0.95
+            tps_x = 0.05
+            pr_y = 100.0
+            pr_x = 10.0
+        elif i == 17:
+            tps_y = 0.05
+            tps_x = 0.75
+            pr_y = 5.0
+            pr_x = 55.0
+        rows.append((org, repo, tps_y, 0.5, 0.5, tps_x, pr_y, 10.0, 10.0, pr_x))
+
+    pred_df = _make_prediction_frame(EvaluationTestPartition.CORE_INTERNAL_TEST, rows)
+    residuals_df, tail_summaries = extract_worst_case_residuals(
+        pred_df,
+        {TargetKind.TPS: 0.2, TargetKind.NATIVE_PR: 5.0},
+        top_k=5,
+    )
+    tps_xgb_top = residuals_df.filter(
+        (pl.col("partition") == EvaluationTestPartition.CORE_INTERNAL_TEST.value)
+        & (pl.col("target_kind") == "tps")
+        & (pl.col("learner_kind") == "xgboost")
+    ).sort("outlier_rank")
+    assert tps_xgb_top.height == 5
+    assert tps_xgb_top["outlier_rank"].to_list() == [1, 2, 3, 4, 5]
+    assert int(tps_xgb_top["sample_id"][0]) == 5
+    assert str(tps_xgb_top["failure_direction"][0]) == FailureDirection.UNDER_PREDICTION.value
+    assert float(tps_xgb_top["abs_error"][0]) == pytest.approx(0.90)
+    assert int(tps_xgb_top["sample_id"][1]) == 17
+    assert str(tps_xgb_top["failure_direction"][1]) == FailureDirection.OVER_PREDICTION.value
+    assert float(tps_xgb_top["abs_error"][1]) == pytest.approx(0.70)
+
+    tps_xgb_sum = next(
+        s for s in tail_summaries if s.target_kind == TargetKind.TPS and s.learner_kind == LearnerKind.XGBOOST
+    )
+    assert tps_xgb_sum.top_1pct_row_count == 1
+    assert tps_xgb_sum.top_5pct_row_count == 5
+    assert 0.0 <= tps_xgb_sum.top_1pct_abs_error_share <= 1.0
+    assert 0.0 <= tps_xgb_sum.top_5pct_sq_error_share <= 1.0
+    assert tps_xgb_sum.top_1pct_abs_error_share == pytest.approx(0.90 / (0.90 + 0.70 + 98 * 0.01))
+
+
+def test_bounded_group_loss_exactness_and_min_stratum_exclusion() -> None:
+    strat_rows = [
+        {
+            "partition": "core_internal_test",
+            "dimension": "continent",
+            "stratum": "Europe",
+            "target_kind": "tps",
+            "learner_kind": "xgboost",
+            "n_rows": 100,
+            "n_orgs": 10,
+            "n_repos": 20,
+            "mae": 0.10,
+            "rmse": 0.12,
+            "mase": 0.80,
+            "skill_mae": 0.1,
+            "skill_rmse": 0.1,
+            "spearman_rho": 0.6,
+            "spearman_p_value": 0.01,
+            "signed_bias": -0.02,
+            "median_signed_error": -0.01,
+            "overprediction_rate": 0.55,
+            "abs_error_p95": 0.2,
+            "abs_error_p99": 0.3,
+        },
+        {
+            "partition": "core_internal_test",
+            "dimension": "continent",
+            "stratum": "North America",
+            "target_kind": "tps",
+            "learner_kind": "xgboost",
+            "n_rows": 120,
+            "n_orgs": 12,
+            "n_repos": 25,
+            "mae": 0.16,
+            "rmse": 0.20,
+            "mase": 1.00,
+            "skill_mae": 0.05,
+            "skill_rmse": 0.05,
+            "spearman_rho": 0.55,
+            "spearman_p_value": 0.01,
+            "signed_bias": 0.01,
+            "median_signed_error": 0.0,
+            "overprediction_rate": 0.48,
+            "abs_error_p95": 0.3,
+            "abs_error_p99": 0.4,
+        },
+        {
+            "partition": "core_internal_test",
+            "dimension": "continent",
+            "stratum": "Asia",
+            "target_kind": "tps",
+            "learner_kind": "xgboost",
+            "n_rows": 50,
+            "n_orgs": 5,
+            "n_repos": 10,
+            "mae": 0.25,
+            "rmse": 0.30,
+            "mase": 1.25,
+            "skill_mae": -0.1,
+            "skill_rmse": -0.1,
+            "spearman_rho": 0.5,
+            "spearman_p_value": 0.01,
+            "signed_bias": 0.06,
+            "median_signed_error": 0.05,
+            "overprediction_rate": 0.30,
+            "abs_error_p95": 0.4,
+            "abs_error_p99": 0.5,
+        },
+        {
+            "partition": "core_internal_test",
+            "dimension": "continent",
+            "stratum": "TinyRegion",
+            "target_kind": "tps",
+            "learner_kind": "xgboost",
+            "n_rows": 10,
+            "n_orgs": 1,
+            "n_repos": 1,
+            "mae": 0.99,
+            "rmse": 0.99,
+            "mase": 9.99,
+            "skill_mae": -5.0,
+            "skill_rmse": -5.0,
+            "spearman_rho": 0.0,
+            "spearman_p_value": 1.0,
+            "signed_bias": 0.90,
+            "median_signed_error": 0.90,
+            "overprediction_rate": 0.0,
+            "abs_error_p95": 0.99,
+            "abs_error_p99": 0.99,
+        },
+        {
+            "partition": "core_internal_test",
+            "dimension": "continent",
+            "stratum": "Europe",
+            "target_kind": "tps",
+            "learner_kind": "naive",
+            "n_rows": 100,
+            "n_orgs": 10,
+            "n_repos": 20,
+            "mae": 0.15,
+            "rmse": 0.20,
+            "mase": 1.00,
+            "skill_mae": 0.0,
+            "skill_rmse": 0.0,
+            "spearman_rho": 0.5,
+            "spearman_p_value": 0.01,
+            "signed_bias": 0.0,
+            "median_signed_error": 0.0,
+            "overprediction_rate": 0.5,
+            "abs_error_p95": 0.3,
+            "abs_error_p99": 0.4,
+        },
+        {
+            "partition": "core_internal_test",
+            "dimension": "continent",
+            "stratum": "North America",
+            "target_kind": "tps",
+            "learner_kind": "naive",
+            "n_rows": 100,
+            "n_orgs": 10,
+            "n_repos": 20,
+            "mae": 0.15,
+            "rmse": 0.20,
+            "mase": 1.00,
+            "skill_mae": 0.0,
+            "skill_rmse": 0.0,
+            "spearman_rho": 0.5,
+            "spearman_p_value": 0.01,
+            "signed_bias": 0.0,
+            "median_signed_error": 0.0,
+            "overprediction_rate": 0.5,
+            "abs_error_p95": 0.3,
+            "abs_error_p99": 0.4,
+        },
+    ]
+    strat_df = pl.DataFrame(strat_rows)
+    bgl_df, bgl_records = compute_bounded_group_loss_audit(
+        strat_df,
+        min_stratum_rows=20,
+        dimensions=("continent",),
+        loss_metrics=("mae",),
+    )
+    assert bgl_df.height == 2
+    xgb_rec = next(r for r in bgl_records if r.learner_kind == LearnerKind.XGBOOST)
+    assert xgb_rec.n_eligible_strata == 3
+    assert xgb_rec.worst_group_stratum == "Asia"
+    assert xgb_rec.best_group_stratum == "Europe"
+    assert xgb_rec.worst_group_loss == pytest.approx(0.25)
+    assert xgb_rec.best_group_loss == pytest.approx(0.10)
+    assert xgb_rec.bgl_max_gap == pytest.approx(0.15)
+    assert xgb_rec.worst_to_best_ratio == pytest.approx(2.5)
+    assert xgb_rec.max_abs_group_signed_bias == pytest.approx(0.06)
+    assert xgb_rec.group_signed_bias_range == pytest.approx(0.08)
+
+    naive_rec = next(r for r in bgl_records if r.learner_kind == LearnerKind.NAIVE)
+    assert naive_rec.bgl_max_gap == pytest.approx(0.0)
+    assert naive_rec.worst_to_best_ratio == pytest.approx(1.0)

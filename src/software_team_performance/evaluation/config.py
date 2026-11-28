@@ -39,9 +39,33 @@ class CliffMagnitude(StrEnum):
     LARGE = "large"
 
 
+class FailureDirection(StrEnum):
+    UNDER_PREDICTION = "under_prediction"
+    OVER_PREDICTION = "over_prediction"
+    EXACT = "exact"
+
+
 DEFAULT_BOOTSTRAP_REPS: Final[int] = 1_000
 MIN_ORG_CLUSTERS: Final[int] = 20
 DEFAULT_ALPHA: Final[float] = 0.05
+DEFAULT_WORST_CASE_TOP_K: Final[int] = 25
+DEFAULT_MIN_STRATUM_ROWS: Final[int] = 20
+BGL_FAIRNESS_DIMENSIONS: Final[tuple[str, ...]] = (
+    "continent",
+    "subregion",
+    "past_activity_tier_binary",
+    "past_activity_tier_tertile",
+)
+BGL_LOSS_METRICS: Final[tuple[str, ...]] = ("mae", "rmse", "mase")
+FAIRNESS_METRIC_RATIONALE: Final[str] = (
+    "Public GH Archive logs contain no protected personal attributes (contributor logins are "
+    "irreversibly SHA-256 hashed), and ground-truth team output legitimately varies across team "
+    "sizes and sprint activity regimes. Demographic Parity (equalised mean predictions across "
+    "strata) would penalise genuine productivity differences; therefore, Step 6 operationalises "
+    "regression fairness via Bounded Group Loss (cross-group error parity across continent, "
+    "subregion, and causal tau <= t past activity tiers), auditing worst-group loss, "
+    "best-group loss, max-min loss gap, worst-to-best ratio, and signed-bias spread."
+)
 
 WEIGHT_SENSITIVITY_SCHEMES: Final[dict[str, TpsWeights]] = {
     "W0_baseline": TpsWeights(
@@ -125,6 +149,8 @@ class Step6Config(BaseModel):
     bootstrap_reps: int = Field(default=DEFAULT_BOOTSTRAP_REPS, ge=10)
     min_org_clusters: int = Field(default=MIN_ORG_CLUSTERS, ge=2)
     alpha: float = Field(default=DEFAULT_ALPHA, gt=0.0, lt=1.0)
+    worst_case_top_k: int = Field(default=DEFAULT_WORST_CASE_TOP_K, ge=1)
+    min_stratum_rows: int = Field(default=DEFAULT_MIN_STRATUM_ROWS, ge=1)
     n_jobs: int = Field(default=-1)
 
     @property
@@ -196,6 +222,14 @@ class Step6Config(BaseModel):
     @property
     def weight_sensitivity_path(self) -> Path:
         return self.processed_dir / "step6_weight_sensitivity.parquet"
+
+    @property
+    def worst_case_residuals_path(self) -> Path:
+        return self.processed_dir / "step6_worst_case_residuals.parquet"
+
+    @property
+    def fairness_bgl_report_path(self) -> Path:
+        return self.processed_dir / "step6_fairness_bgl_report.parquet"
 
     @property
     def evaluation_manifest_path(self) -> Path:

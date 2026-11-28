@@ -14,6 +14,7 @@ import polars as pl
 
 from software_team_performance.evaluation.bootstrap import run_cluster_bootstrap
 from software_team_performance.evaluation.config import (
+    FAIRNESS_METRIC_RATIONALE,
     EvaluationTestPartition,
     Step6Config,
 )
@@ -25,6 +26,8 @@ from software_team_performance.evaluation.metrics import (
 )
 from software_team_performance.evaluation.robustness import (
     attach_region_and_activity_metadata,
+    compute_bounded_group_loss_audit,
+    extract_worst_case_residuals,
     fit_causal_activity_cutpoints,
     run_stratification_audit,
     run_tps_weight_sensitivity,
@@ -230,50 +233,6 @@ def run_step6_pipeline(
     ]
     predictions_df = pl.concat(prediction_frames, how="vertical")
 
-    point_metrics: list[PointMetricsRecord] = []
-    for partition in (
-        EvaluationTestPartition.CORE_INTERNAL_TEST,
-        EvaluationTestPartition.EXTERNAL_OOS_TEST,
-    ):
-        part_df = predictions_df.filter(pl.col("partition") == partition.value)
-        n_rows = part_df.height
-        n_orgs = int(part_df["org_name"].n_unique())
-        n_repos = int(part_df.select(["org_name", "repo_name"]).unique().height)
-        for target_kind in (TargetKind.TPS, TargetKind.NATIVE_PR):
-            t_key = target_kind.value
-            y_true = part_df[f"{t_key}_y_true"].to_numpy()
-            y_naive = part_df[f"{t_key}_y_pred_naive"].to_numpy()
-            scale = train_naive_mae_map[target_kind]
-            for learner_kind in (
-                LearnerKind.NAIVE,
-                LearnerKind.ELASTICNET,
-                LearnerKind.XGBOOST,
-            ):
-                y_pred = part_df[f"{t_key}_y_pred_{learner_kind.value}"].to_numpy()
-                metrics = compute_point_metrics(y_true, y_pred, y_naive, scale)
-                point_metrics.append(
-                    PointMetricsRecord(
-                        partition=partition,
-                        target_kind=target_kind,
-                        learner_kind=learner_kind,
-                        n_rows=n_rows,
-                        n_orgs=n_orgs,
-                        n_repos=n_repos,
-                        mae=metrics["mae"],
-                        rmse=metrics["rmse"],
-                        mase=metrics["mase"],
-                        skill_mae=metrics["skill_mae"],
-                        skill_rmse=metrics["skill_rmse"],
-                        spearman_rho=metrics["spearman_rho"],
-                        spearman_p_value=metrics["spearman_p_value"],
-                        train_naive_mae=metrics["train_naive_mae"],
-                        test_naive_mae=metrics["test_naive_mae"],
-                        test_naive_rmse=metrics["test_naive_rmse"],
-                    )
-                )
-
-    sub_rq2_records = consolidate_subrq2_stability(cv_fold_metrics_df, point_metrics)
-
     bootstrap_summaries: list[ClusterBootstrapSummary] = []
     bootstrap_frames: list[pl.DataFrame] = []
     paired_test_frames: list[pl.DataFrame] = []
@@ -304,8 +263,80 @@ def run_step6_pipeline(
         paired_test_records.extend(paired_recs)
 
     point_and_bootstrap_df = pl.concat(bootstrap_frames, how="vertical")
+    signed_bias_ci_lookup: dict[tuple[str, str, str], tuple[float, float]] = {}
+    for row in (
+        point_and_bootstrap_df.filter(
+            (pl.col("record_kind") == "model_metric") & (pl.col("metric") == "signed_bias")
+        ).to_dicts()
+    ):
+        signed_bias_ci_lookup[
+            (str(row["partition"]), str(row["target_scope"]), str(row["learner_or_pair"]))
+        ] = (float(row["ci95_low"]), float(row["ci95_high"]))
+
+    point_metrics: list[PointMetricsRecord] = []
+    for partition in (
+        EvaluationTestPartition.CORE_INTERNAL_TEST,
+        EvaluationTestPartition.EXTERNAL_OOS_TEST,
+    ):
+        part_df = predictions_df.filter(pl.col("partition") == partition.value)
+        n_rows = part_df.height
+        n_orgs = int(part_df["org_name"].n_unique())
+        n_repos = int(part_df.select(["org_name", "repo_name"]).unique().height)
+        for target_kind in (TargetKind.TPS, TargetKind.NATIVE_PR):
+            t_key = target_kind.value
+            y_true = part_df[f"{t_key}_y_true"].to_numpy()
+            y_naive = part_df[f"{t_key}_y_pred_naive"].to_numpy()
+            scale = train_naive_mae_map[target_kind]
+            for learner_kind in (
+                LearnerKind.NAIVE,
+                LearnerKind.ELASTICNET,
+                LearnerKind.XGBOOST,
+            ):
+                y_pred = part_df[f"{t_key}_y_pred_{learner_kind.value}"].to_numpy()
+                metrics = compute_point_metrics(y_true, y_pred, y_naive, scale)
+                ci_low, ci_high = signed_bias_ci_lookup[
+                    (partition.value, t_key, learner_kind.value)
+                ]
+                point_metrics.append(
+                    PointMetricsRecord(
+                        partition=partition,
+                        target_kind=target_kind,
+                        learner_kind=learner_kind,
+                        n_rows=n_rows,
+                        n_orgs=n_orgs,
+                        n_repos=n_repos,
+                        mae=metrics["mae"],
+                        rmse=metrics["rmse"],
+                        mase=metrics["mase"],
+                        skill_mae=metrics["skill_mae"],
+                        skill_rmse=metrics["skill_rmse"],
+                        spearman_rho=metrics["spearman_rho"],
+                        spearman_p_value=metrics["spearman_p_value"],
+                        signed_bias=metrics["signed_bias"],
+                        median_signed_error=metrics["median_signed_error"],
+                        overprediction_rate=metrics["overprediction_rate"],
+                        abs_error_p95=metrics["abs_error_p95"],
+                        abs_error_p99=metrics["abs_error_p99"],
+                        signed_bias_ci95_low=ci_low,
+                        signed_bias_ci95_high=ci_high,
+                        train_naive_mae=metrics["train_naive_mae"],
+                        test_naive_mae=metrics["test_naive_mae"],
+                        test_naive_rmse=metrics["test_naive_rmse"],
+                    )
+                )
+
+    sub_rq2_records = consolidate_subrq2_stability(cv_fold_metrics_df, point_metrics)
     repo_paired_tests_df = pl.concat(paired_test_frames, how="vertical")
     stratification_df = run_stratification_audit(predictions_df, train_naive_mae_map)
+    worst_case_residuals_df, residual_tail_summaries = extract_worst_case_residuals(
+        predictions_df,
+        train_naive_mae_map,
+        top_k=config.worst_case_top_k,
+    )
+    fairness_bgl_df, bgl_records = compute_bounded_group_loss_audit(
+        stratification_df,
+        min_stratum_rows=config.min_stratum_rows,
+    )
 
     weight_sensitivity_df, weight_sensitivity_summary = run_tps_weight_sensitivity(
         core_train_val_df,
@@ -349,6 +380,9 @@ def run_step6_pipeline(
         paired_repo_tests=paired_test_records,
         activity_cutpoints=cutpoints,
         weight_sensitivity_summary=weight_sensitivity_summary,
+        residual_tail_summaries=residual_tail_summaries,
+        bounded_group_loss_audit=bgl_records,
+        fairness_metric_rationale=FAIRNESS_METRIC_RATIONALE,
     )
 
     if not dry_run:
@@ -357,6 +391,8 @@ def run_step6_pipeline(
         _atomic_write_parquet(repo_paired_tests_df, config.repo_paired_tests_path)
         _atomic_write_parquet(stratification_df, config.stratification_audit_path)
         _atomic_write_parquet(weight_sensitivity_df, config.weight_sensitivity_path)
+        _atomic_write_parquet(worst_case_residuals_df, config.worst_case_residuals_path)
+        _atomic_write_parquet(fairness_bgl_df, config.fairness_bgl_report_path)
         _atomic_write_json(manifest.model_dump(mode="json"), config.evaluation_manifest_path)
 
     return {
@@ -369,6 +405,8 @@ def run_step6_pipeline(
         "paired_tests_rows": repo_paired_tests_df.height,
         "stratification_rows": stratification_df.height,
         "weight_sensitivity_rows": weight_sensitivity_df.height,
+        "worst_case_residuals_rows": worst_case_residuals_df.height,
+        "fairness_bgl_rows": fairness_bgl_df.height,
         "cluster_units": {
             s.partition.value: {
                 "cluster_unit": s.cluster_unit.value,

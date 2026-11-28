@@ -510,3 +510,186 @@ def save_tps_weight_sensitivity_plot(
     fig.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     return output_path
+
+
+def save_error_analysis_and_bgl_fairness_plot(
+    predictions_df: pl.DataFrame,
+    stratification_df: pl.DataFrame,
+    bgl_df: pl.DataFrame,
+    output_path: Path,
+) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.rcParams["axes.spines.top"] = False
+    plt.rcParams["axes.spines.right"] = False
+
+    fig, axes = plt.subplots(1, 3, figsize=(18.2, 6.2), dpi=300)
+    ax_bias, ax_bgl, ax_tail = axes
+
+    tps_strat = stratification_df.filter(
+        (pl.col("target_kind") == TargetKind.TPS.value)
+        & (
+            pl.col("learner_kind").is_in(
+                [LearnerKind.NAIVE.value, LearnerKind.ELASTICNET.value, LearnerKind.XGBOOST.value]
+            )
+        )
+    )
+
+    bias_rows = (
+        tps_strat.filter(
+            (
+                (pl.col("dimension") == "continent")
+                | (pl.col("dimension") == "past_activity_tier_tertile")
+            )
+            & (pl.col("n_rows") >= 20)
+        )
+        .with_columns(
+            pl.when(pl.col("partition") == EvaluationTestPartition.CORE_INTERNAL_TEST.value)
+            .then(pl.lit("Internal: ") + pl.col("stratum"))
+            .otherwise(pl.lit("Ext OOS: ") + pl.col("stratum"))
+            .alias("label")
+        )
+    )
+    ordered_labels = (
+        bias_rows.filter(pl.col("learner_kind") == LearnerKind.XGBOOST.value)
+        .sort(["partition", "dimension", "stratum"])["label"]
+        .unique(maintain_order=True)
+        .to_list()
+    )
+    y_bias = np.arange(len(ordered_labels), dtype=np.float64)
+    offsets = {
+        LearnerKind.NAIVE.value: -0.22,
+        LearnerKind.ELASTICNET.value: 0.0,
+        LearnerKind.XGBOOST.value: 0.22,
+    }
+    ax_bias.axvline(0.0, color=COLOR_RED, linestyle="--", linewidth=1.1, alpha=0.85)
+    for l_key in (LearnerKind.NAIVE.value, LearnerKind.ELASTICNET.value, LearnerKind.XGBOOST.value):
+        xs = []
+        ys = []
+        for idx, lbl in enumerate(ordered_labels):
+            sub = bias_rows.filter((pl.col("label") == lbl) & (pl.col("learner_kind") == l_key))
+            if sub.height > 0:
+                xs.append(float(sub["signed_bias"][0]))
+                ys.append(y_bias[idx] + offsets[l_key])
+        ax_bias.scatter(
+            xs,
+            ys,
+            color=_learner_color(l_key),
+            s=42,
+            label=_learner_label(l_key),
+            zorder=4,
+        )
+    ax_bias.set_yticks(y_bias)
+    ax_bias.set_yticklabels(ordered_labels, fontsize=8.4)
+    ax_bias.invert_yaxis()
+    ax_bias.set_xlabel("Signed Bias e_bar = mean(Y - Y_hat)", fontsize=9.2)
+    ax_bias.set_title(
+        "(a) TPS Subgroup Signed Prediction Bias",
+        loc="left",
+        fontsize=10.4,
+        fontweight="bold",
+        color=COLOR_SLATE_DARK,
+    )
+    ax_bias.legend(frameon=False, fontsize=8.2, loc="lower left")
+    ax_bias.grid(axis="x", alpha=0.25, linestyle=":")
+
+    bgl_tps = bgl_df.filter(
+        (pl.col("target_kind") == TargetKind.TPS.value)
+        & (pl.col("loss_metric") == "mase")
+        & (
+            pl.col("dimension").is_in(
+                ["continent", "subregion", "past_activity_tier_tertile"]
+            )
+        )
+    ).with_columns(
+        pl.when(pl.col("partition") == EvaluationTestPartition.CORE_INTERNAL_TEST.value)
+        .then(pl.lit("Internal: ") + pl.col("dimension"))
+        .otherwise(pl.lit("Ext OOS: ") + pl.col("dimension"))
+        .alias("dim_label")
+    )
+    dim_labels = (
+        bgl_tps.select(["partition", "dimension", "dim_label"])
+        .unique()
+        .sort(["partition", "dimension"])["dim_label"]
+        .to_list()
+    )
+    y_bgl = np.arange(len(dim_labels), dtype=np.float64)
+    for idx, d_lbl in enumerate(dim_labels):
+        for l_key in (LearnerKind.NAIVE.value, LearnerKind.ELASTICNET.value, LearnerKind.XGBOOST.value):
+            sub = bgl_tps.filter((pl.col("dim_label") == d_lbl) & (pl.col("learner_kind") == l_key))
+            if sub.height == 0:
+                continue
+            lo = float(sub["best_group_loss"][0])
+            hi = float(sub["worst_group_loss"][0])
+            gap = float(sub["bgl_max_gap"][0])
+            y_val = y_bgl[idx] + offsets[l_key]
+            col = _learner_color(l_key)
+            ax_bgl.plot([lo, hi], [y_val, y_val], color=col, linewidth=2.3, zorder=3)
+            ax_bgl.scatter([lo, hi], [y_val, y_val], color=col, s=36, zorder=4)
+            ax_bgl.text(
+                hi + 0.015,
+                y_val,
+                f"gap={gap:.2f}",
+                va="center",
+                ha="left",
+                fontsize=7.6,
+                color=COLOR_SLATE_DARK,
+            )
+    ax_bgl.axvline(1.0, color=COLOR_RED, linestyle="--", linewidth=1.0, alpha=0.8)
+    ax_bgl.set_yticks(y_bgl)
+    ax_bgl.set_yticklabels(dim_labels, fontsize=8.4)
+    ax_bgl.invert_yaxis()
+    x_lo, x_hi = ax_bgl.get_xlim()
+    ax_bgl.set_xlim(x_lo, x_hi + 0.16 * max(0.3, x_hi - x_lo))
+    ax_bgl.set_xlabel("Subgroup MASE Range [Best, Worst]", fontsize=9.2)
+    ax_bgl.set_title(
+        "(b) Bounded Group Loss (MASE) Range & Gap",
+        loc="left",
+        fontsize=10.4,
+        fontweight="bold",
+        color=COLOR_SLATE_DARK,
+    )
+    ax_bgl.grid(axis="x", alpha=0.25, linestyle=":")
+
+    curve_specs = (
+        (EvaluationTestPartition.CORE_INTERNAL_TEST.value, TargetKind.TPS.value, "Internal: TPS (XGB)", COLOR_TEAL, "-"),
+        (EvaluationTestPartition.CORE_INTERNAL_TEST.value, TargetKind.NATIVE_PR.value, "Internal: Native PR (XGB)", COLOR_PURPLE, "-"),
+        (EvaluationTestPartition.EXTERNAL_OOS_TEST.value, TargetKind.TPS.value, "Ext OOS: TPS (XGB)", COLOR_TEAL, "--"),
+        (EvaluationTestPartition.EXTERNAL_OOS_TEST.value, TargetKind.NATIVE_PR.value, "Ext OOS: Native PR (XGB)", COLOR_PURPLE, "--"),
+    )
+    pct_grid = np.linspace(0.0, 100.0, 201)
+    ax_tail.plot([0.0, 100.0], [0.0, 100.0], color=COLOR_GRAY, linestyle=":", linewidth=1.1, label="Uniform error")
+    for p_key, t_key, lbl, col, ls in curve_specs:
+        sub = predictions_df.filter(pl.col("partition") == p_key)
+        abs_err = np.abs(sub[f"{t_key}_y_true"].to_numpy() - sub[f"{t_key}_y_pred_xgboost"].to_numpy())
+        sorted_desc = np.sort(abs_err)[::-1]
+        total_err = float(np.sum(sorted_desc))
+        cum_share = (np.cumsum(sorted_desc) / total_err * 100.0) if total_err > 0.0 else np.zeros_like(sorted_desc)
+        x_pct = np.arange(1, sorted_desc.size + 1, dtype=np.float64) / sorted_desc.size * 100.0
+        y_interp = np.interp(pct_grid, np.insert(x_pct, 0, 0.0), np.insert(cum_share, 0, 0.0))
+        ax_tail.plot(pct_grid, y_interp, color=col, linestyle=ls, linewidth=2.0, label=lbl)
+    ax_tail.axvline(10.0, color=COLOR_AMBER, linestyle="--", linewidth=1.0, alpha=0.8)
+    ax_tail.set_xlabel("Top Percentile of Bi-Weeks by |e_i| (%)", fontsize=9.2)
+    ax_tail.set_ylabel("Cumulative Share of Total |e_i| (%)", fontsize=9.2)
+    ax_tail.set_xlim(0.0, 100.0)
+    ax_tail.set_ylim(0.0, 102.0)
+    ax_tail.set_title(
+        "(c) Tail Error Concentration Curves (XGBoost)",
+        loc="left",
+        fontsize=10.4,
+        fontweight="bold",
+        color=COLOR_SLATE_DARK,
+    )
+    ax_tail.legend(frameon=False, fontsize=8.0, loc="lower right")
+    ax_tail.grid(alpha=0.25, linestyle=":")
+
+    fig.suptitle(
+        "Step 6 Error Analysis, Residual Tail Concentration, and Bounded Group Loss Fairness",
+        fontsize=12.0,
+        fontweight="bold",
+        color=COLOR_SLATE_DARK,
+        y=0.985,
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    fig.savefig(output_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
