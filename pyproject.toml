@@ -32,6 +32,7 @@ stp-step2 = "software_team_performance.preparation.pipeline:main"
 stp-step3 = "software_team_performance.features_targets.pipeline:main"
 stp-step4 = "software_team_performance.splitting.pipeline:main"
 stp-step5 = "software_team_performance.training.pipeline:main"
+stp-step6 = "software_team_performance.evaluation.pipeline:main"
 
 [dependency-groups]
 dev = [

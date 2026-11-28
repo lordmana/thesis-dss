@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from typing import Sequence
 
+from software_team_performance.evaluation.pipeline import main as step6_main
 from software_team_performance.extraction.pipeline import main as step1_main
 from software_team_performance.features_targets.pipeline import main as step3_main
 from software_team_performance.preparation.pipeline import main as step2_main
@@ -36,6 +37,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     step5_parser.add_argument("--optuna-trials", type=int, default=None)
     step5_parser.add_argument("--n-jobs", type=int, default=None)
     step5_parser.add_argument("--dry-run", action="store_true")
+
+    step6_parser = subparsers.add_parser("step6")
+    step6_parser.add_argument("--project-root", type=str, default=None)
+    step6_parser.add_argument("--bootstrap-reps", type=int, default=None)
+    step6_parser.add_argument("--n-jobs", type=int, default=None)
+    step6_parser.add_argument("--dry-run", action="store_true")
 
     args, remaining = parser.parse_known_args(argv)
     if args.command == "step1":
@@ -85,6 +92,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             forwarded_step5.append("--dry-run")
         return step5_main(forwarded_step5)
+
+    if args.command == "step6":
+        forwarded_step6: list[str] = list(remaining)
+        if args.project_root:
+            forwarded_step6.extend(["--project-root", args.project_root])
+        if args.bootstrap_reps is not None:
+            forwarded_step6.extend(["--bootstrap-reps", str(args.bootstrap_reps)])
+        if args.n_jobs is not None:
+            forwarded_step6.extend(["--n-jobs", str(args.n_jobs)])
+        if args.dry_run:
+            forwarded_step6.append("--dry-run")
+        return step6_main(forwarded_step6)
 
     parser.print_help()
     return 0
