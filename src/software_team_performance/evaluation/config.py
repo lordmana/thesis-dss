@@ -174,6 +174,10 @@ class Step6Config(BaseModel):
         return self.raw_dir / "step1_selection_manifest.parquet"
 
     @property
+    def overlap_audit_path(self) -> Path:
+        return self.project_root / "data" / "interim" / "step2_overlap_audit.json"
+
+    @property
     def step3_feature_manifest_path(self) -> Path:
         return self.processed_dir / "step3_feature_manifest.json"
 

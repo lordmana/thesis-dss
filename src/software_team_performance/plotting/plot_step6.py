@@ -42,6 +42,8 @@ def save_main_rq_oos_forest_plot(
     bootstrap_df: pl.DataFrame,
     manifest: Step6EvaluationManifest,
     output_path: Path,
+    *,
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
@@ -69,7 +71,10 @@ def save_main_rq_oos_forest_plot(
         LearnerKind.XGBOOST.value,
     )
 
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 5.8), dpi=300, sharey=True)
+    if compact_thesis:
+        fig, axes = plt.subplots(3, 1, figsize=(8.6, 9.6), dpi=300, sharey=False)
+    else:
+        fig, axes = plt.subplots(1, 3, figsize=(16.0, 5.8), dpi=300, sharey=True)
     row_labels: list[str] = []
     for t_key, t_label in targets:
         for p_key, p_label in partitions:
@@ -132,26 +137,31 @@ def save_main_rq_oos_forest_plot(
         x_lo, x_hi = ax.get_xlim()
         ax.set_xlim(x_lo, x_hi + 0.14 * max(0.2, x_hi - x_lo))
 
-    axes[0].set_yticks(y_base)
-    axes[0].set_yticklabels(row_labels, fontsize=9.0, color=COLOR_SLATE_DARK)
+    if compact_thesis:
+        for ax in axes:
+            ax.set_yticks(y_base)
+            ax.set_yticklabels(row_labels, fontsize=9.2, color=COLOR_SLATE_DARK)
+    else:
+        axes[0].set_yticks(y_base)
+        axes[0].set_yticklabels(row_labels, fontsize=9.0, color=COLOR_SLATE_DARK)
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(
         handles,
         labels,
         frameon=False,
-        fontsize=9.2,
+        fontsize=9.4 if compact_thesis else 9.2,
         loc="upper center",
         ncol=3,
-        bbox_to_anchor=(0.55, 0.935),
+        bbox_to_anchor=(0.55, 0.945 if compact_thesis else 0.935),
     )
     fig.suptitle(
         "Main RQ Out-of-Sample Forecasting Performance with 95% Cluster-Bootstrap Confidence Intervals (B = 1,000)",
-        fontsize=12.0,
+        fontsize=11.5 if compact_thesis else 12.0,
         fontweight="bold",
         color=COLOR_SLATE_DARK,
         y=0.985,
     )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.89))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.91 if compact_thesis else 0.89))
     fig.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     return output_path
@@ -162,12 +172,17 @@ def save_subrq2_stability_and_paired_diffs_plot(
     predictions_df: pl.DataFrame,
     manifest: Step6EvaluationManifest,
     output_path: Path,
+    *,
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
     plt.rcParams["axes.spines.right"] = False
 
-    fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(15.2, 5.8), dpi=300)
+    if compact_thesis:
+        fig, (ax_left, ax_right) = plt.subplots(2, 1, figsize=(8.8, 8.6), dpi=300)
+    else:
+        fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(15.2, 5.8), dpi=300)
 
     point_lookup = {
         (r.partition.value, r.target_kind.value, r.learner_kind.value): r
@@ -440,6 +455,8 @@ def save_stratification_region_activity_plot(
 def save_tps_weight_sensitivity_plot(
     weight_df: pl.DataFrame,
     output_path: Path,
+    *,
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
@@ -457,7 +474,8 @@ def save_tps_weight_sensitivity_plot(
     short_labels = ["W0", "W1", "W2", "W3", "W4", "W5", "W6"]
     x_pos = np.arange(len(scheme_order), dtype=np.float64)
 
-    fig, axes = plt.subplots(2, 2, figsize=(14.5, 8.2), dpi=300, sharex=True)
+    figsize = (10.2, 7.2) if compact_thesis else (14.5, 8.2)
+    fig, axes = plt.subplots(2, 2, figsize=figsize, dpi=300, sharex=True)
     panels = (
         ("core_internal_test", "mase", "(a) Internal Test: TPS MASE across W0..W6", "MASE"),
         ("external_oos_test", "mase", "(b) External OOS: TPS MASE across W0..W6", "MASE"),
@@ -517,12 +535,17 @@ def save_error_analysis_and_bgl_fairness_plot(
     stratification_df: pl.DataFrame,
     bgl_df: pl.DataFrame,
     output_path: Path,
+    *,
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
     plt.rcParams["axes.spines.right"] = False
 
-    fig, axes = plt.subplots(1, 3, figsize=(18.2, 6.2), dpi=300)
+    if compact_thesis:
+        fig, axes = plt.subplots(3, 1, figsize=(9.0, 11.2), dpi=300)
+    else:
+        fig, axes = plt.subplots(1, 3, figsize=(18.2, 6.2), dpi=300)
     ax_bias, ax_bgl, ax_tail = axes
 
     tps_strat = stratification_df.filter(

@@ -265,21 +265,32 @@ def verify_external_oos_overlap_audit(
     overlap_audit_payload: dict[str, Any],
 ) -> OverlapVerificationSummary:
     summary_section = overlap_audit_payload["summary"]
+    filter_mode = str(summary_section.get("filter_mode", "actor_event_removal"))
+    max_share = float(summary_section.get("max_repo_shared_event_share", 0.05))
     pre_metrics = OverlapMetrics.model_validate(summary_section["pre_filter"])
     post_metrics = OverlapMetrics.model_validate(summary_section["post_filter"])
 
-    if post_metrics.shared_contributors != 0:
-        raise AssertionError(
-            f"Expected zero post-filter shared contributors, got {post_metrics.shared_contributors}"
-        )
-    if post_metrics.jaccard_similarity != 0.0:
-        raise AssertionError(
-            f"Expected post-filter Jaccard == 0.0, got {post_metrics.jaccard_similarity}"
-        )
-    if post_metrics.containment_oos != 0.0:
-        raise AssertionError(
-            f"Expected post-filter C_OOS == 0.0, got {post_metrics.containment_oos}"
-        )
+    if filter_mode == "actor_event_removal":
+        if post_metrics.shared_contributors != 0:
+            raise AssertionError(
+                f"Expected zero post-filter shared contributors, got {post_metrics.shared_contributors}"
+            )
+        if post_metrics.jaccard_similarity != 0.0:
+            raise AssertionError(
+                f"Expected post-filter Jaccard == 0.0, got {post_metrics.jaccard_similarity}"
+            )
+        if post_metrics.containment_oos != 0.0:
+            raise AssertionError(
+                f"Expected post-filter C_OOS == 0.0, got {post_metrics.containment_oos}"
+            )
+    elif filter_mode == "whole_repo_intact":
+        zero_sub = summary_section.get("zero_overlap_subset", {})
+        if float(zero_sub.get("containment_oos", -1.0)) != 0.0 or float(zero_sub.get("jaccard_similarity", -1.0)) != 0.0:
+            raise AssertionError(
+                f"Expected zero-overlap OOS subset to have J=0 and C_OOS=0, got {zero_sub}"
+            )
+    else:
+        raise AssertionError(f"Unsupported filter_mode in Step 2 overlap audit: {filter_mode}")
 
     core_all = pl.concat(
         [
@@ -302,6 +313,7 @@ def verify_external_oos_overlap_audit(
         )
 
     by_repo = overlap_audit_payload.get("by_repo")
+    zero_repo_count = 0
     if isinstance(by_repo, list) and by_repo:
         kept_repos = {
             str(item["repo_name"])
@@ -312,10 +324,18 @@ def verify_external_oos_overlap_audit(
             raise AssertionError("External OOS repos not verified in Step 2 overlap audit")
         for item in by_repo:
             if bool(item.get("kept_in_oos_panel", False)):
-                if float(item.get("post_jaccard", -1.0)) != 0.0 or float(item.get("post_containment_oos", -1.0)) != 0.0:
-                    raise AssertionError(
-                        f"Non-zero post-filter overlap on kept OOS repo {item.get('repo_name')}"
-                    )
+                if bool(item.get("is_zero_overlap_oos", False)) or int(item.get("pre_shared_contributors", -1)) == 0:
+                    zero_repo_count += 1
+                if filter_mode == "actor_event_removal":
+                    if float(item.get("post_jaccard", -1.0)) != 0.0 or float(item.get("post_containment_oos", -1.0)) != 0.0:
+                        raise AssertionError(
+                            f"Non-zero post-filter overlap on kept OOS repo {item.get('repo_name')}"
+                        )
+                else:
+                    if float(item.get("shared_event_share", 1.0)) >= max_share:
+                        raise AssertionError(
+                            f"Kept OOS repo {item.get('repo_name')} exceeds max_repo_shared_event_share={max_share}"
+                        )
 
     lookback_rows = oos_df.filter(
         pl.col("origin_split_role") == SplitRole.EXTERNAL_OOS_LOOKBACK.value
@@ -331,6 +351,7 @@ def verify_external_oos_overlap_audit(
         min_bw = int(repo_counts["n"].min())
         max_bw = int(repo_counts["n"].max())
 
+    zero_sub_meta = summary_section.get("zero_overlap_subset", {})
     return OverlapVerificationSummary(
         pre_filter=pre_metrics,
         post_filter=post_metrics,
@@ -340,7 +361,11 @@ def verify_external_oos_overlap_audit(
         external_oos_post_cutoff_origin_rows=post_cutoff_rows,
         external_oos_biweeks_per_repo_min=min_bw,
         external_oos_biweeks_per_repo_max=max_bw,
-        verified_zero_overlap=True,
+        verified_zero_overlap=(post_metrics.containment_oos == 0.0),
+        filter_mode=filter_mode,
+        max_repo_shared_event_share=max_share,
+        zero_overlap_repos=int(zero_sub_meta.get("repos", zero_repo_count)),
+        zero_overlap_containment_oos=float(zero_sub_meta.get("containment_oos", 0.0)),
     )
 
 

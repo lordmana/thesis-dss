@@ -14,6 +14,8 @@ from scipy.cluster.hierarchy import dendrogram
 def save_target_distribution_plot(
     train_tps_df: pl.DataFrame,
     output_path: Path,
+    *,
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     pr_counts = np.asarray(train_tps_df["target_pr_merged_next_14d"].to_list(), dtype=np.float64)
@@ -22,7 +24,10 @@ def save_target_distribution_plot(
     q_vals = np.asarray(train_tps_df["tps_q"].to_list(), dtype=np.float64)
     r_vals = np.asarray(train_tps_df["tps_r"].to_list(), dtype=np.float64)
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.8), dpi=300)
+    if compact_thesis:
+        fig, axes = plt.subplots(3, 1, figsize=(8.2, 9.0), dpi=300)
+    else:
+        fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.8), dpi=300)
 
     axes[0].hist(np.log1p(pr_counts), bins=40, color="#2b5c8f", edgecolor="white", alpha=0.9)
     axes[0].axvline(np.log1p(np.median(pr_counts)), color="#c85a32", linestyle="--", linewidth=1.3, label=f"Median={np.median(pr_counts):.1f}")

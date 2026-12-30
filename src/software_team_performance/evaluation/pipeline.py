@@ -227,11 +227,28 @@ def run_step6_pipeline(
         for partition, frame in test_frames_raw.items()
     }
 
+    zero_overlap_repos: set[str] = set()
+    if config.overlap_audit_path.exists():
+        overlap_payload = json.loads(config.overlap_audit_path.read_text(encoding="utf-8"))
+        for item in overlap_payload.get("by_repo", []):
+            if bool(item.get("kept_in_oos_panel", False)) and (
+                bool(item.get("is_zero_overlap_oos", False))
+                or int(item.get("pre_shared_contributors", -1)) == 0
+            ):
+                zero_overlap_repos.add(str(item["repo_name"]))
+
     prediction_frames = [
         _build_partition_predictions_frame(partition, eval_df, bundles)
         for partition, eval_df in test_frames_enriched.items()
     ]
-    predictions_df = pl.concat(prediction_frames, how="vertical")
+    predictions_df = pl.concat(prediction_frames, how="vertical").with_columns(
+        pl.when(pl.col("partition") != EvaluationTestPartition.EXTERNAL_OOS_TEST.value)
+        .then(pl.lit("Core"))
+        .when(pl.col("repo_name").is_in(sorted(zero_overlap_repos)))
+        .then(pl.lit("Zero-Overlap (C_OOS=0)"))
+        .otherwise(pl.lit("Low-Overlap (<5% events)"))
+        .alias("oos_overlap_tier")
+    )
 
     bootstrap_summaries: list[ClusterBootstrapSummary] = []
     bootstrap_frames: list[pl.DataFrame] = []

@@ -100,7 +100,11 @@ def _process_single_repo_parquet(
     split_df = assign_split_role(filtered, config)
     human_df = split_df.filter(~is_bot_login_expr("actor_login"))
 
-    if part_role == PartitionRole.EXTERNAL_OOS.value and shared_actor_set:
+    if (
+        part_role == PartitionRole.EXTERNAL_OOS.value
+        and config.oos_overlap_filter_mode == "actor_event_removal"
+        and shared_actor_set
+    ):
         human_df = human_df.filter(
             ~pl.col("actor_login")
             .cast(pl.String)
@@ -264,6 +268,8 @@ def run_step2_pipeline(
         oos_raw_df,
         login_col="actor_login",
         drop_zero_test_repos=True,
+        max_repo_shared_event_share=config.max_repo_shared_event_share,
+        filter_mode=config.oos_overlap_filter_mode,
     )
 
     train_actors_set = set(

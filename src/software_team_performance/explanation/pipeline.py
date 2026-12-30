@@ -54,6 +54,7 @@ from software_team_performance.splitting.quarantine import (
     load_step4_train_cv_bundle,
 )
 from software_team_performance.training.bundles import load_frozen_bundle
+from software_team_performance.training.config import TargetKind
 
 
 def _atomic_write_parquet(frame: pl.DataFrame, output_path: Path) -> None:
@@ -84,7 +85,7 @@ def _collect_package_versions(
 
 def _tracked_input_paths(config: Step7Config) -> dict[str, Path]:
     return {
-        "step5_tps_xgboost_bundle": config.tps_xgboost_bundle_path,
+        f"step5_{config.target_kind.value}_xgboost_bundle": config.bundle_path,
         "step4_core_train_val": config.core_train_val_path,
         "step4_core_internal_test": config.core_internal_test_path,
         "step4_external_oos_test": config.external_oos_test_path,
@@ -109,7 +110,8 @@ def run_step7_pipeline(
 
     pre_hashes = {key: sha256_file(path) for key, path in tracked_paths.items()}
 
-    bundle = load_frozen_bundle(config.tps_xgboost_bundle_path)
+    bundle = load_frozen_bundle(config.bundle_path)
+    pred_col_name = "y_pred_tps" if config.target_kind == TargetKind.TPS else "y_pred_native_pr"
     core_train_val_df, _, _ = load_step4_train_cv_bundle(config.project_root)
     locked_tests = load_step4_locked_test_sets(
         config.project_root,
@@ -166,7 +168,7 @@ def run_step7_pipeline(
             trans.X_transformed,
             trans.y_pred,
             X_bg,
-            tolerance=config.additivity_tolerance,
+            tolerance=config.effective_additivity_tolerance,
             n_jobs=config.n_jobs,
         )
         primary_computations[partition] = comp
@@ -184,7 +186,7 @@ def run_step7_pipeline(
             bootstrap_reps=config.bootstrap_reps,
             seed=config.seed,
             min_org_clusters=config.min_org_clusters,
-            tolerance=config.additivity_tolerance,
+            tolerance=config.effective_additivity_tolerance,
         )
         additivity_audits.append(audit)
         bootstrap_summaries.append(boot_sum)
@@ -200,6 +202,7 @@ def run_step7_pipeline(
                 y_pred=trans.y_pred,
                 family_arrays=fam_arrays,
                 shap_values=comp.shap_values,
+                pred_col_name=pred_col_name,
             )
         )
 
@@ -233,7 +236,7 @@ def run_step7_pipeline(
         sensitivity_background_sizes=config.sensitivity_background_sizes,
         sensitivity_eval_cap=config.sensitivity_eval_cap,
         seed=config.seed,
-        tolerance=config.additivity_tolerance,
+        tolerance=config.effective_additivity_tolerance,
         n_jobs=config.n_jobs,
     )
 
@@ -290,6 +293,7 @@ def run_step7_pipeline(
 
     return {
         "dry_run": dry_run,
+        "target_kind": config.target_kind.value,
         "seed": config.seed,
         "background_size": background_summary.actual_size,
         "bootstrap_reps": config.bootstrap_reps,
@@ -308,6 +312,7 @@ def run_step7_pipeline(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stp-step7")
     parser.add_argument("--project-root", type=Path, default=None)
+    parser.add_argument("--target-kind", choices=[t.value for t in TargetKind], default=None)
     parser.add_argument("--background-size", type=int, default=None)
     parser.add_argument("--bootstrap-reps", type=int, default=None)
     parser.add_argument("--n-jobs", type=int, default=None)
@@ -320,6 +325,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     overrides: dict[str, Any] = {}
     if args.project_root is not None:
         overrides["project_root"] = args.project_root
+    if args.target_kind is not None:
+        overrides["target_kind"] = TargetKind(args.target_kind)
     if args.background_size is not None:
         overrides["background_size"] = args.background_size
     if args.bootstrap_reps is not None:

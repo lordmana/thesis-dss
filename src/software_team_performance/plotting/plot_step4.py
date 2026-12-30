@@ -359,7 +359,7 @@ def save_three_partition_overview_plot(
         bbox_to_anchor=(0.5, 0.01),
     )
     fig.suptitle(
-        "Step 4 Empirical Three-Partition Temporal Validation Architecture (N = 66,261 Bi-Week Samples)",
+        f"Step 4 Empirical Three-Partition Temporal Validation Architecture (N = {manifest.total_input_rows:,} Bi-Week Samples)",
         fontsize=13.0,
         fontweight="bold",
         y=0.98,

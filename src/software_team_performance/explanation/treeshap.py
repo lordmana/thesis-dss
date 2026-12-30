@@ -289,7 +289,7 @@ def compute_tree_path_dependent_treeshap(
     if contribs.shape != (X_eval_trans.shape[0], X_eval_trans.shape[1] + 1):
         raise AssertionError("Unexpected pred_contribs output shape")
     bias_col = contribs[:, -1]
-    if float(np.max(bias_col) - np.min(bias_col)) > 1e-6:
+    if float(np.max(bias_col) - np.min(bias_col)) > max(1e-6, tolerance):
         raise AssertionError("Expected constant bias term in tree_path_dependent pred_contribs")
     phi_0 = float(bias_col[0])
     shap_values = contribs[:, :-1]

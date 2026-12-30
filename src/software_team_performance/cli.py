@@ -47,6 +47,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     step7_parser = subparsers.add_parser("step7")
     step7_parser.add_argument("--project-root", type=str, default=None)
+    step7_parser.add_argument("--target-kind", choices=["tps", "native_pr"], default=None)
     step7_parser.add_argument("--background-size", type=int, default=None)
     step7_parser.add_argument("--bootstrap-reps", type=int, default=None)
     step7_parser.add_argument("--n-jobs", type=int, default=None)
@@ -117,6 +118,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         forwarded_step7: list[str] = list(remaining)
         if args.project_root:
             forwarded_step7.extend(["--project-root", args.project_root])
+        if args.target_kind is not None:
+            forwarded_step7.extend(["--target-kind", args.target_kind])
         if args.background_size is not None:
             forwarded_step7.extend(["--background-size", str(args.background_size)])
         if args.bootstrap_reps is not None:

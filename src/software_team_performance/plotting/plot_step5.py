@@ -363,12 +363,15 @@ def save_optuna_convergence_plot(
 def save_cv_mase_stability_plot(
     cv_fold_metrics_df: pl.DataFrame,
     output_path: Path,
+    *,
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
     plt.rcParams["axes.spines.right"] = False
 
-    fig, axes = plt.subplots(2, 2, figsize=(14.5, 8.8), dpi=300, gridspec_kw={"width_ratios": [1.85, 1.0]})
+    figsize = (10.5, 7.6) if compact_thesis else (14.5, 8.8)
+    fig, axes = plt.subplots(2, 2, figsize=figsize, dpi=300, gridspec_kw={"width_ratios": [1.75, 1.0]})
 
     target_specs = (
         ("tps", "Composite TPS"),

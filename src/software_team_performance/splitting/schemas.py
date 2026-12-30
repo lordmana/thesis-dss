@@ -123,6 +123,10 @@ class OverlapVerificationSummary(BaseModel):
     external_oos_biweeks_per_repo_min: int
     external_oos_biweeks_per_repo_max: int
     verified_zero_overlap: bool
+    filter_mode: str = "actor_event_removal"
+    max_repo_shared_event_share: float = 0.05
+    zero_overlap_repos: int = 0
+    zero_overlap_containment_oos: float = 0.0
 
 
 class Step4SplitManifest(BaseModel):

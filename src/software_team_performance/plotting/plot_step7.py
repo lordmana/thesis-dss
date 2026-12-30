@@ -49,6 +49,10 @@ def _short_feature_label(name: str) -> str:
 def save_family_importance_comparison_plot(
     family_df: pl.DataFrame,
     output_path: Path,
+    *,
+    target_label: str = "TPS",
+    external_cluster_label: str = "External OOS Test (30 repo clusters)",
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
@@ -61,18 +65,23 @@ def save_family_importance_comparison_plot(
     y_pos = np.arange(len(order_families), dtype=np.float64)
     bar_h = 0.34
 
-    fig, axes = plt.subplots(1, 2, figsize=(15.5, 5.6), dpi=300, sharey=True)
+    if compact_thesis:
+        fig, axes = plt.subplots(2, 1, figsize=(8.8, 7.2), dpi=300, sharey=True)
+    else:
+        fig, axes = plt.subplots(1, 2, figsize=(15.5, 5.6), dpi=300, sharey=True)
     panels = (
         ("mean_abs_phi_G", "ci95_low", "ci95_high", r"Grouped Family Importance $\bar{I}_G = \mathbb{E}[|\Phi_G(x)|]$"),
         ("per_feature_intensity", "per_feature_ci95_low", "per_feature_ci95_high", r"Per-Feature Intensity $\bar{I}_G / |G|$"),
     )
     part_specs = (
         (EvaluationTestPartition.CORE_INTERNAL_TEST.value, "15% Internal Test (103 org clusters)", COLOR_TEAL, -bar_h / 2),
-        (EvaluationTestPartition.EXTERNAL_OOS_TEST.value, "External OOS Test (54 repo clusters)", COLOR_AMBER, bar_h / 2),
+        (EvaluationTestPartition.EXTERNAL_OOS_TEST.value, external_cluster_label, COLOR_AMBER, bar_h / 2),
     )
 
     for ax_idx, (val_col, lo_col, hi_col, xlabel_txt) in enumerate(panels):
         ax = axes[ax_idx]
+        max_hi = float(family_df[hi_col].max() or 1.0)
+        pad_x = max_hi * 0.018
         for p_key, p_label, p_color, offset in part_specs:
             p_sub = family_df.filter(pl.col("partition") == p_key)
             row_map = {str(r["family"]): r for r in p_sub.to_dicts()}
@@ -98,7 +107,7 @@ def save_family_importance_comparison_plot(
                 else:
                     txt = f"{val:.4f}"
                 ax.text(
-                    hi + (0.0015 if ax_idx == 0 else 0.0004),
+                    hi + pad_x,
                     y_pos[idx] + offset,
                     txt,
                     va="center",
@@ -120,8 +129,8 @@ def save_family_importance_comparison_plot(
     axes[0].legend(loc="lower right", frameon=True, fontsize=8.8)
 
     fig.suptitle(
-        "Sub-RQ3: Exact Interventional TreeSHAP Grouped Family Attribution (Internal vs. External OOS)",
-        fontsize=12.8,
+        f"Sub-RQ3 ({target_label}): Exact Interventional TreeSHAP Grouped Family Attribution (Internal vs. External OOS)",
+        fontsize=12.6,
         fontweight="bold",
         y=1.01,
     )
@@ -140,6 +149,7 @@ def _draw_beeswarm_panel(
     *,
     title: str,
     seed: int,
+    target_label: str = "TPS",
 ) -> plt.cm.ScalarMappable:
     rng = np.random.default_rng(seed)
     n_rows = shap_values.shape[0]
@@ -174,7 +184,7 @@ def _draw_beeswarm_panel(
     ax.set_yticks(np.arange(len(feature_list)))
     ax.set_yticklabels([_short_feature_label(f) for f in feature_list], fontsize=8.4)
     ax.invert_yaxis()
-    ax.set_xlabel(r"TreeSHAP Attribution $\phi_j(x_i)$ on TPS", fontsize=9.8, fontweight="bold")
+    ax.set_xlabel(rf"TreeSHAP Attribution $\phi_j(x_i)$ on {target_label}", fontsize=9.8, fontweight="bold")
     ax.set_title(title, fontsize=10.8, fontweight="bold")
     ax.grid(axis="x", linestyle=":", alpha=0.45)
 
@@ -192,6 +202,8 @@ def save_beeswarm_top_and_cas_plot(
     output_path: Path,
     *,
     seed: int = 1984,
+    target_label: str = "TPS",
+    compact_thesis: bool = False,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
@@ -215,7 +227,16 @@ def save_beeswarm_top_and_cas_plot(
     ]
     feature_index_map = {name: idx for idx, name in enumerate(selected_feature_names)}
 
-    fig, axes = plt.subplots(1, 2, figsize=(16.2, 6.8), dpi=300)
+    if compact_thesis:
+        fig, axes = plt.subplots(
+            2,
+            1,
+            figsize=(9.2, 10.2),
+            dpi=300,
+            gridspec_kw={"height_ratios": [15, 10]},
+        )
+    else:
+        fig, axes = plt.subplots(1, 2, figsize=(16.2, 6.8), dpi=300)
     _draw_beeswarm_panel(
         axes[0],
         top15_features,
@@ -224,6 +245,7 @@ def save_beeswarm_top_and_cas_plot(
         X_trans_internal,
         title="(a) Top 15 Predictors Overall (15% Internal Test)",
         seed=seed,
+        target_label=target_label,
     )
     sm = _draw_beeswarm_panel(
         axes[1],
@@ -233,12 +255,13 @@ def save_beeswarm_top_and_cas_plot(
         X_trans_internal,
         title="(b) All 10 Retained CAS Features [Local, Global, Contextual]",
         seed=seed + 1,
+        target_label=target_label,
     )
 
     cbar = fig.colorbar(sm, ax=axes.ravel().tolist(), fraction=0.018, pad=0.02)
     cbar.set_label("Standardised Feature Value (z-score, clipped [-2.5, 2.5])", fontsize=9.2)
     fig.suptitle(
-        "Directional TreeSHAP Distributions: Top Predictors vs. CAS Team-Dynamics Features",
+        f"Directional TreeSHAP Distributions ({target_label}): Top Predictors vs. CAS Features",
         fontsize=12.6,
         fontweight="bold",
         y=1.01,
@@ -255,6 +278,7 @@ def save_cas_nonlinear_dependence_plot(
     output_path: Path,
     *,
     seed: int = 1984,
+    target_label: str = "TPS",
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
@@ -346,7 +370,7 @@ def save_cas_nonlinear_dependence_plot(
         ax.grid(True, linestyle=":", alpha=0.45)
 
     fig.suptitle(
-        "Nonlinear TreeSHAP Dependence Curves for Top CAS Predictors (15% Internal Test)",
+        f"Nonlinear TreeSHAP Dependence Curves for Top CAS Predictors ({target_label}, 15% Internal Test)",
         fontsize=12.2,
         fontweight="bold",
         y=1.03,
@@ -361,6 +385,9 @@ def save_heuristics_and_waterfall_plot(
     family_df: pl.DataFrame,
     sample_values_df: pl.DataFrame,
     output_path: Path,
+    *,
+    target_label: str = "TPS",
+    pred_col_name: str = "y_pred_tps",
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams["axes.spines.top"] = False
@@ -398,12 +425,14 @@ def save_heuristics_and_waterfall_plot(
 
     int_samples = sample_values_df.filter(
         pl.col("partition") == EvaluationTestPartition.CORE_INTERNAL_TEST.value
-    ).sort("y_pred_tps")
+    ).sort(pred_col_name)
     low_row = int_samples.row(int(0.05 * int_samples.height), named=True)
     high_row = int_samples.row(int(0.95 * int_samples.height), named=True)
 
     ax_right = axes[1]
     phi_0 = float(high_row["phi_0"])
+    max_x_ref = max(float(high_row[pred_col_name]), phi_0)
+    text_pad = max_x_ref * 0.015
     step_labels = [r"Base $\phi_0$"] + [FAMILY_DISPLAY_NAMES[f] for f in order_fams] + [r"Pred $\hat{f}(x)$"]
     y_slots = np.arange(len(step_labels), dtype=np.float64)
 
@@ -417,7 +446,7 @@ def save_heuristics_and_waterfall_plot(
             edgecolor=line_color,
             linewidth=1.1,
         )
-        ax_right.text(phi_0 + 0.008, y_slots[0] + y_offset, f"{phi_0:.3f}", va="center", fontsize=7.8)
+        ax_right.text(phi_0 + text_pad, y_slots[0] + y_offset, f"{phi_0:.3f}", va="center", fontsize=7.8)
         for idx, fam_name in enumerate(order_fams, start=1):
             delta = float(row_dict[f"phi_family_{fam_name}"])
             left_edge = running if delta >= 0.0 else running + delta
@@ -433,9 +462,9 @@ def save_heuristics_and_waterfall_plot(
                 linewidth=0.9,
             )
             running += delta
-            text_x = max(left_edge + abs(delta), running) + 0.008
+            text_x = max(left_edge + abs(delta), running) + text_pad
             ax_right.text(text_x, y_slots[idx] + y_offset, f"{delta:+.3f}", va="center", fontsize=7.8)
-        y_hat = float(row_dict["y_pred_tps"])
+        y_hat = float(row_dict[pred_col_name])
         ax_right.barh(
             y_slots[-1] + y_offset,
             y_hat,
@@ -444,7 +473,7 @@ def save_heuristics_and_waterfall_plot(
             alpha=0.90,
         )
         ax_right.text(
-            y_hat + 0.008,
+            y_hat + text_pad,
             y_slots[-1] + y_offset,
             f"{y_hat:.3f} ({tag})",
             va="center",
@@ -459,16 +488,17 @@ def save_heuristics_and_waterfall_plot(
     ax_right.set_yticks(y_slots)
     ax_right.set_yticklabels(step_labels, fontsize=9.2, fontweight="bold")
     ax_right.invert_yaxis()
-    ax_right.set_xlabel("Predicted TPS & Additive Family Contributions", fontsize=10.0, fontweight="bold")
-    ax_right.set_xlim(0.0, max(float(high_row["y_pred_tps"]), phi_0) * 1.48)
-    ax_right.set_title("(b) Exact Family Waterfalls: 95th vs. 5th Percentile TPS", fontsize=10.6, fontweight="bold")
+    ax_right.set_xlabel(f"Predicted {target_label} & Additive Family Contributions", fontsize=10.0, fontweight="bold")
+    min_x = min(0.0, float(low_row[pred_col_name]) * 1.15)
+    ax_right.set_xlim(min_x, max_x_ref * 1.48)
+    ax_right.set_title(f"(b) Exact Family Waterfalls: 95th vs. 5th Percentile {target_label}", fontsize=10.6, fontweight="bold")
     ax_right.grid(axis="x", linestyle=":", alpha=0.45)
 
     legend_handles = [
         mpatches.Patch(color=COLOR_TEAL, alpha=0.82, label="Positive Family Effect"),
         mpatches.Patch(color=COLOR_RED, alpha=0.82, label="Negative Family Effect"),
-        mpatches.Patch(color=COLOR_SLATE_DARK, label="High-TPS Repo (95th pct)"),
-        mpatches.Patch(color=COLOR_PURPLE, label="Low-TPS Repo (5th pct)"),
+        mpatches.Patch(color=COLOR_SLATE_DARK, label=f"High-{target_label} Repo (95th pct)"),
+        mpatches.Patch(color=COLOR_PURPLE, label=f"Low-{target_label} Repo (5th pct)"),
     ]
     ax_right.legend(handles=legend_handles, loc="upper right", fontsize=8.0, frameon=True)
 

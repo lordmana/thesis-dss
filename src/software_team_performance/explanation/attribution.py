@@ -398,6 +398,7 @@ def build_sample_values_frame(
     y_pred: np.ndarray,
     family_arrays: Mapping[FeatureFamily, np.ndarray],
     shap_values: np.ndarray,
+    pred_col_name: str = "y_pred_tps",
 ) -> pl.DataFrame:
     base_df = eval_df.select(
         [
@@ -418,7 +419,7 @@ def build_sample_values_frame(
         ]
     )
     extra_series: list[pl.Series] = [
-        pl.Series("y_pred_tps", y_pred, dtype=pl.Float64),
+        pl.Series(pred_col_name, y_pred, dtype=pl.Float64),
         pl.Series("phi_0", np.full(eval_df.height, phi_0, dtype=np.float64), dtype=pl.Float64),
     ]
     for family in FAMILY_ORDER:

@@ -87,7 +87,12 @@ def audit_and_filter_contributor_overlap(
     *,
     login_col: str = "actor_login",
     drop_zero_test_repos: bool = True,
+    max_repo_shared_event_share: float = 0.05,
+    filter_mode: str = "whole_repo_intact",
 ) -> tuple[pl.DataFrame, dict[str, Any], pl.DataFrame, pl.DataFrame]:
+    if filter_mode not in ("whole_repo_intact", "actor_event_removal"):
+        raise ValueError(f"Unsupported oos_overlap_filter_mode: {filter_mode}")
+
     train_actors = _extract_normalized_logins(train_frame, login_col)
     oos_df = oos_frame.collect() if isinstance(oos_frame, pl.LazyFrame) else oos_frame
     oos_norm = oos_df.with_columns(
@@ -116,17 +121,34 @@ def audit_and_filter_contributor_overlap(
         }
         pre_repo = compute_overlap_metrics(train_actors, repo_actors)
         shared_events = sub.filter(pl.col("_norm_actor").is_in(shared_actors)).height
-        remaining = sub.filter(~pl.col("_norm_actor").is_in(shared_actors))
-        remaining_test_events = remaining.filter(
-            pl.col("split_role").cast(pl.String) == SplitRole.EXTERNAL_OOS_TEST.value
-        ).height
-        post_repo_actors = {
-            norm
-            for v in remaining["_norm_actor"].unique().to_list()
-            if (norm := normalize_login_value(v)) is not None
-        }
-        kept_repo = (not drop_zero_test_repos) or (remaining_test_events > 0)
-        post_repo = compute_overlap_metrics(train_actors, post_repo_actors if kept_repo else set())
+        shared_event_share = (shared_events / sub.height) if sub.height > 0 else 0.0
+        is_zero_overlap = pre_repo.shared_contributors == 0
+
+        if filter_mode == "whole_repo_intact":
+            all_test_events = sub.filter(
+                pl.col("split_role").cast(pl.String) == SplitRole.EXTERNAL_OOS_TEST.value
+            ).height
+            kept_repo = (shared_event_share < max_repo_shared_event_share) and (
+                (not drop_zero_test_repos) or (all_test_events > 0)
+            )
+            post_events = sub.height if kept_repo else 0
+            post_test_events = all_test_events if kept_repo else 0
+            post_repo = pre_repo if kept_repo else compute_overlap_metrics(train_actors, set())
+        else:
+            remaining = sub.filter(~pl.col("_norm_actor").is_in(shared_actors))
+            remaining_test_events = remaining.filter(
+                pl.col("split_role").cast(pl.String) == SplitRole.EXTERNAL_OOS_TEST.value
+            ).height
+            post_repo_actors = {
+                norm
+                for v in remaining["_norm_actor"].unique().to_list()
+                if (norm := normalize_login_value(v)) is not None
+            }
+            kept_repo = (not drop_zero_test_repos) or (remaining_test_events > 0)
+            post_events = remaining.height if kept_repo else 0
+            post_test_events = remaining_test_events if kept_repo else 0
+            post_repo = compute_overlap_metrics(train_actors, post_repo_actors if kept_repo else set())
+
         repo_rows.append(
             {
                 "org_name": org_name,
@@ -137,13 +159,14 @@ def audit_and_filter_contributor_overlap(
                 "pre_containment_oos": pre_repo.containment_oos,
                 "pre_events": sub.height,
                 "shared_actor_events": shared_events,
-                "shared_event_share": (shared_events / sub.height) if sub.height > 0 else 0.0,
-                "post_events": remaining.height if kept_repo else 0,
-                "post_test_events": remaining_test_events if kept_repo else 0,
+                "shared_event_share": shared_event_share,
+                "post_events": post_events,
+                "post_test_events": post_test_events,
                 "post_oos_contributors": post_repo.oos_contributors,
                 "post_shared_contributors": post_repo.shared_contributors,
                 "post_jaccard": post_repo.jaccard_similarity,
                 "post_containment_oos": post_repo.containment_oos,
+                "is_zero_overlap_oos": is_zero_overlap,
                 "kept_in_oos_panel": kept_repo,
             }
         )
@@ -154,9 +177,12 @@ def audit_and_filter_contributor_overlap(
         if repo_audit_df.height > 0
         else []
     )
-    filtered_oos = oos_norm.filter(
-        ~pl.col("_norm_actor").is_in(shared_actors) & pl.col("repo_name").is_in(kept_repos)
-    ).drop("_norm_actor")
+    if filter_mode == "whole_repo_intact":
+        filtered_oos = oos_norm.filter(pl.col("repo_name").is_in(kept_repos)).drop("_norm_actor")
+    else:
+        filtered_oos = oos_norm.filter(
+            ~pl.col("_norm_actor").is_in(shared_actors) & pl.col("repo_name").is_in(kept_repos)
+        ).drop("_norm_actor")
 
     org_rows: list[dict[str, Any]] = []
     for org_name in sorted({str(r["org_name"]) for r in repo_rows}):
@@ -193,22 +219,74 @@ def audit_and_filter_contributor_overlap(
 
     post_oos_actors = _extract_normalized_logins(filtered_oos, login_col)
     post_metrics = compute_overlap_metrics(train_actors, post_oos_actors)
-    if post_metrics.containment_oos != 0.0 or post_metrics.jaccard_similarity != 0.0:
+
+    zero_overlap_repos = sorted(
+        {str(r["repo_name"]) for r in repo_rows if r["kept_in_oos_panel"] and r["is_zero_overlap_oos"]}
+    )
+    zero_overlap_frame = filtered_oos.filter(pl.col("repo_name").is_in(zero_overlap_repos))
+    zero_overlap_actors = _extract_normalized_logins(zero_overlap_frame, login_col)
+    zero_overlap_metrics = compute_overlap_metrics(train_actors, zero_overlap_actors)
+    if zero_overlap_metrics.containment_oos != 0.0 or zero_overlap_metrics.jaccard_similarity != 0.0:
         raise AssertionError(
-            f"Contributor leakage persists after overlap filter: J={post_metrics.jaccard_similarity}, C={post_metrics.containment_oos}"
+            f"Zero-overlap OOS subset leaked shared actors: J={zero_overlap_metrics.jaccard_similarity}, C={zero_overlap_metrics.containment_oos}"
         )
 
+    if filter_mode == "actor_event_removal":
+        if post_metrics.containment_oos != 0.0 or post_metrics.jaccard_similarity != 0.0:
+            raise AssertionError(
+                f"Contributor leakage persists after overlap filter: J={post_metrics.jaccard_similarity}, C={post_metrics.containment_oos}"
+            )
+    else:
+        for r in repo_rows:
+            if r["kept_in_oos_panel"] and float(r["shared_event_share"]) >= max_repo_shared_event_share:
+                raise AssertionError(
+                    f"Retained OOS repo {r['repo_name']} exceeds shared_event_share threshold: {r['shared_event_share']}"
+                )
+
+    kept_shared_events = sum(
+        int(r["shared_actor_events"]) for r in repo_rows if r["kept_in_oos_panel"]
+    )
+    excluded_high_overlap_repos = sorted(
+        {
+            str(r["repo_name"])
+            for r in repo_rows
+            if not r["kept_in_oos_panel"] and float(r["shared_event_share"]) >= max_repo_shared_event_share
+        }
+    )
+    excluded_zero_test_repos = sorted(
+        {
+            str(r["repo_name"])
+            for r in repo_rows
+            if not r["kept_in_oos_panel"] and str(r["repo_name"]) not in excluded_high_overlap_repos
+        }
+    )
+
     summary = {
+        "filter_mode": filter_mode,
+        "max_repo_shared_event_share": max_repo_shared_event_share,
         "pre_filter": pre_metrics.model_dump(),
         "post_filter": post_metrics.model_dump(),
         "pre_oos_events": oos_df.height,
         "post_oos_events": filtered_oos.height,
-        "dropped_shared_actor_events": oos_df.height - filtered_oos.height,
+        "dropped_shared_actor_events": (
+            0 if filter_mode == "whole_repo_intact" else (oos_df.height - filtered_oos.height)
+        ),
+        "dropped_high_overlap_repo_events": (
+            (oos_df.height - filtered_oos.height) if filter_mode == "whole_repo_intact" else 0
+        ),
+        "retained_shared_actor_events": kept_shared_events if filter_mode == "whole_repo_intact" else 0,
         "pre_oos_repos": oos_df["repo_name"].n_unique() if oos_df.height > 0 else 0,
         "post_oos_repos": filtered_oos["repo_name"].n_unique() if filtered_oos.height > 0 else 0,
-        "excluded_zero_test_repos": sorted(
-            {r["repo_name"] for r in repo_rows if not r["kept_in_oos_panel"]}
-        ),
+        "excluded_high_overlap_repos": excluded_high_overlap_repos,
+        "excluded_zero_test_repos": excluded_zero_test_repos,
+        "zero_overlap_subset": {
+            "repos": len(zero_overlap_repos),
+            "orgs": zero_overlap_frame["org_name"].n_unique() if zero_overlap_frame.height > 0 else 0,
+            "events": zero_overlap_frame.height,
+            "jaccard_similarity": zero_overlap_metrics.jaccard_similarity,
+            "containment_oos": zero_overlap_metrics.containment_oos,
+            "repo_names": zero_overlap_repos,
+        },
     }
     return filtered_oos, summary, repo_audit_df, org_audit_df
 

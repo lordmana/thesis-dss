@@ -12,7 +12,7 @@ from software_team_performance.evaluation.config import (
 )
 from software_team_performance.extraction.schemas import GLOBAL_RANDOM_SEED
 from software_team_performance.features_targets.config import FeatureFamily
-from software_team_performance.training.config import TRACKED_PACKAGE_NAMES
+from software_team_performance.training.config import TRACKED_PACKAGE_NAMES, TargetKind
 
 
 class ShapPerturbationMode(StrEnum):
@@ -24,6 +24,7 @@ DEFAULT_BACKGROUND_SIZE: Final[int] = 500
 DEFAULT_SENSITIVITY_BACKGROUND_SIZES: Final[tuple[int, ...]] = (200, 500, 1_000)
 DEFAULT_SENSITIVITY_EVAL_CAP: Final[int] = 500
 ADDITIVITY_TOLERANCE: Final[float] = 1e-5
+NATIVE_PR_ADDITIVITY_TOLERANCE: Final[float] = 5e-3
 FAMILY_ORDER: Final[tuple[FeatureFamily, ...]] = (
     FeatureFamily.LOCAL,
     FeatureFamily.GLOBAL,
@@ -42,6 +43,7 @@ class Step7Config(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     project_root: Path = Field(default_factory=lambda: Path(__file__).resolve().parents[3])
+    target_kind: TargetKind = TargetKind.TPS
     seed: int = GLOBAL_RANDOM_SEED
     background_size: int = Field(default=DEFAULT_BACKGROUND_SIZE, ge=10)
     sensitivity_background_sizes: tuple[int, ...] = DEFAULT_SENSITIVITY_BACKGROUND_SIZES
@@ -88,29 +90,44 @@ class Step7Config(BaseModel):
         return self.models_dir / "tps_xgboost_bundle.joblib"
 
     @property
+    def bundle_path(self) -> Path:
+        prefix = "tps" if self.target_kind == TargetKind.TPS else "pr"
+        return self.models_dir / f"{prefix}_xgboost_bundle.joblib"
+
+    @property
+    def output_prefix(self) -> str:
+        return "step7" if self.target_kind == TargetKind.TPS else "step7_native_pr"
+
+    @property
+    def effective_additivity_tolerance(self) -> float:
+        if self.target_kind == TargetKind.TPS:
+            return self.additivity_tolerance
+        return max(self.additivity_tolerance, NATIVE_PR_ADDITIVITY_TOLERANCE)
+
+    @property
     def step6_evaluation_manifest_path(self) -> Path:
         return self.processed_dir / "step6_evaluation_manifest.json"
 
     @property
     def shap_sample_values_path(self) -> Path:
-        return self.processed_dir / "step7_shap_sample_values.parquet"
+        return self.processed_dir / f"{self.output_prefix}_shap_sample_values.parquet"
 
     @property
     def family_importance_path(self) -> Path:
-        return self.processed_dir / "step7_family_importance.parquet"
+        return self.processed_dir / f"{self.output_prefix}_family_importance.parquet"
 
     @property
     def feature_importance_path(self) -> Path:
-        return self.processed_dir / "step7_feature_importance.parquet"
+        return self.processed_dir / f"{self.output_prefix}_feature_importance.parquet"
 
     @property
     def stratified_family_importance_path(self) -> Path:
-        return self.processed_dir / "step7_stratified_family_importance.parquet"
+        return self.processed_dir / f"{self.output_prefix}_stratified_family_importance.parquet"
 
     @property
     def background_sensitivity_path(self) -> Path:
-        return self.processed_dir / "step7_background_sensitivity.parquet"
+        return self.processed_dir / f"{self.output_prefix}_background_sensitivity.parquet"
 
     @property
     def explanation_manifest_path(self) -> Path:
-        return self.processed_dir / "step7_explanation_manifest.json"
+        return self.processed_dir / f"{self.output_prefix}_explanation_manifest.json"

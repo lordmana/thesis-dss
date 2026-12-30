@@ -133,7 +133,13 @@ def run_stratification_audit(
         EvaluationTestPartition.EXTERNAL_OOS_TEST,
     ):
         part_df = predictions_df.filter(pl.col("partition") == partition.value)
-        for dimension in dimensions:
+        part_dims = list(dimensions)
+        if (
+            partition == EvaluationTestPartition.EXTERNAL_OOS_TEST
+            and "oos_overlap_tier" in part_df.columns
+        ):
+            part_dims.append("oos_overlap_tier")
+        for dimension in part_dims:
             groups = part_df.partition_by(dimension, as_dict=True, maintain_order=True)
             for key_tuple, group_df in groups.items():
                 stratum_val = str(key_tuple[0] if isinstance(key_tuple, tuple) else key_tuple)

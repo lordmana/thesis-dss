@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -62,7 +62,8 @@ class Step2Config(BaseModel):
     pre_cutoff_end_utc: datetime = PRE_CUTOFF_END_UTC
     extraction_end_utc: datetime = EXTRACTION_END_UTC
     external_oos_lookback_start_utc: datetime = EXTERNAL_OOS_LOOKBACK_START_UTC
-    max_repo_shared_event_share: float = Field(default=0.5, ge=0.0, le=1.0)
+    max_repo_shared_event_share: float = Field(default=0.05, ge=0.0, le=1.0)
+    oos_overlap_filter_mode: Literal["whole_repo_intact", "actor_event_removal"] = "whole_repo_intact"
     collinearity_abs_rho: float = Field(default=0.90, gt=0.0, le=1.0)
     pruning: RawPruningThresholds = Field(default_factory=RawPruningThresholds)
     seed: int = GLOBAL_RANDOM_SEED
